@@ -62,18 +62,23 @@ private[dedicated] trait BodyStrings extends BodyScope:
     * a group in both languages for a regex, every other `$` form and a backslash differ.
     */
   protected def translateStringReplace(objExpr: String, all: Boolean, args: List[RastNode]): String =
-    def literal(n: RastNode): Option[String] = n.value.collect { case RastValue.Str(s) => s }.filter(_ => n.kind == "StringLiteral")
+    // every text the replacement can be: a literal, or a `?:` choosing between such
+    def literals(n: RastNode): Option[List[String]] = n.kind match
+      case "StringLiteral"                                   => n.value.collect { case RastValue.Str(s) => List(s) }
+      case "ParenthesizedExpression" if n.children.size == 1 => literals(n.children.head)
+      case "ConditionalExpression" if n.children.size == 3   => for a <- literals(n.children(1)); b <- literals(n.children(2)) yield a ++ b
+      case _                                                 => None
     args match
-      case List(pat, rep) if literal(rep).isDefined =>
-        val r = literal(rep).get
+      case List(pat, rep) if literals(rep).isDefined =>
+        val rs = literals(rep).get
         pat.kind match
           case "StringLiteral" =>
-            if r.contains('$') || r.contains('\\') then refuse("replace-replacement-pattern")
+            if rs.exists(r => r.contains('$') || r.contains('\\')) then refuse("replace-replacement-pattern")
             val p = translateExpr(pat)
             if all then s"$objExpr.replace($p, ${translateExpr(rep)})"
             else s"$objExpr.replaceFirst(java.util.regex.Pattern.quote($p), ${translateExpr(rep)})"
           case "RegularExpressionLiteral" =>
-            if r.contains('\\') || r.replaceAll("\\$[0-9]", "").contains('$') then refuse("replace-replacement-pattern")
+            if rs.exists(r => r.contains('\\') || r.replaceAll("\\$[0-9]", "").contains('$')) then refuse("replace-replacement-pattern")
             val flags = pat.value.collect { case RastValue.Str(s) => s }.orElse(pat.text).getOrElse("").reverse.takeWhile(_ != '/')
             val re    = translateExpr(pat)
             if all || flags.contains('g') then s"$re.replaceAllIn($objExpr, ${translateExpr(rep)})"

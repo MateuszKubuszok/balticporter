@@ -8,9 +8,11 @@ private[dedicated] trait BodyObjects extends BodyScope:
 
   protected def translateExprAt(node: RastNode, expectedType: String): String
 
+  protected def checkAtSlot(node: RastNode, slot: String): Unit
+
   // a literal's value at the parameter it fills, checked as a call's argument is: an optional value where one is required is refused
   private def valueAt(v: RastNode, tpe: String): String =
-    exprType(v).foreach(checkTypeCompatibility(_, tpe))
+    checkAtSlot(v, tpe)
     translateExprAt(v, tpe)
 
   /** The `(key, value)` pairs of an object literal whose every property is a plain `k: v` or `k`; none when one is a spread, a method or a computed key, each of which builds what a key list cannot

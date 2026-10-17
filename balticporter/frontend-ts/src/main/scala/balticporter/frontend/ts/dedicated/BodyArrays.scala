@@ -61,8 +61,11 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
           if value.isDefined then keyProven(node, children.head, children(1))
           else if element.isDefined then indexProven(node, children.head, children(1)) || tupleProven(children.head, children(1))
           else indexProven(node, children.head, children(1)) || tupleProven(children.head, children(1)) || keyProven(node, children.head, children(1))
-        if !proven then refuse("read-past-end")
-        s"$obj($idx)"
+        // an absent Double read only as an operand of arithmetic: JS computes NaN from `undefined`, as from NaN
+        if !proven && element.orElse(value).contains("Double") && inArithmetic(node) then if value.isDefined then s"$obj.getOrElse($idx, Double.NaN)" else s"$obj.lift($idx).getOrElse(Double.NaN)"
+        else
+          if !proven then refuse("read-past-end")
+          s"$obj($idx)"
 
   /** JS `xs.splice(start, count, ...items)` on a buffer: a negative start counts from the end, both bounds are clamped into the array, one argument removes to the end, the items are inserted where
     * the removed run was, and the removed elements are the answer. Every argument is evaluated, a spread copied, before the array changes. A bound must be a number; anything else is refused.
@@ -151,6 +154,40 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
           case None              => s"{ val $v = ${translateExpr(lhs)}; ${r.get._1()}.exists($v $op _) }"
       }
 
+  // `n` is an operand of numeric arithmetic, whose result is NaN for an `undefined` operand as for a NaN one: `-`, `*`, `/`, `%`, `**`, a unary minus, and `+` beside a number
+  private def inArithmetic(n: RastNode): Boolean =
+    val arithmetic = Set("MinusToken", "AsteriskToken", "SlashToken", "PercentToken", "AsteriskAsteriskToken")
+    var at         = n
+    var up         = parentOf(n)
+    while up.exists(_.kind == "ParenthesizedExpression") do
+      at = up.get
+      up = parentOf(at)
+    up.exists { p =>
+      p.kind == "BinaryExpression" && p.children.size == 2 && p.operator.exists { op =>
+        arithmetic(op) || op == "PlusToken" && p.children.find(_ ne at).flatMap(exprType).exists(numericTypes)
+      } || p.kind == "PrefixUnaryExpression" && p.operator.contains("MinusToken")
+    }
+
+  /** `a === b` (or `!==`, `==`, `!=`) where one operand is a read past the end of primitive elements: JS's `undefined` equals no number, string or boolean, which an absent `Option` answers, and
+    * `== null` holds for the absent element alone. Both operands are evaluated, in order. None where neither operand is such a read, or the other is no value of the element's kind.
+    */
+  protected def equatedAbsentRead(lhs: RastNode, rhs: RastNode, negated: Boolean): Option[() => String] =
+    val (l, r) = (absentRead(lhs), absentRead(rhs))
+    if l.isDefined == r.isDefined then None
+    else
+      val ((option, t), other) = if l.isDefined then (l.get, rhs) else (r.get, lhs)
+      val nullish              = other.kind == "NullKeyword" || other.kind == "UndefinedKeyword" || (other.kind == "Identifier" && other.text.contains("undefined"))
+      val comparable           = exprType(other).exists(o => numericTypes(o) && numericTypes(t) || o == t && (o == "Boolean" || o == "String"))
+      Option.when(nullish || comparable) { () =>
+        if nullish then s"${option()}.${if negated then "isDefined" else "isEmpty"}"
+        else
+          val (o, v, e) = (freshLabel("o"), freshLabel("v"), freshLabel("e"))
+          val test      =
+            if l.isDefined then s"{ val $o = ${option()}; val $v = ${translateExpr(other)}; $o.exists($e => $e == $v) }"
+            else s"{ val $v = ${translateExpr(other)}; ${option()}.exists($e => $e == $v) }"
+          if negated then s"!($test)" else test
+      }
+
   /** The buffer type of `const xs = []` whose last read is the body's own `return xs`, read off the declared result: JS returns the array itself, and a buffer of the result's element type holds every
     * element the result admits. None where the local or that return sits in a nested function, or the result names no element type the body can write.
     */
@@ -165,6 +202,31 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
       e <- extractElementType(rt)
       if writableType(e)
     yield s"scala.collection.mutable.ArrayBuffer[$e]"
+
+  /** The conversion copying a FRESH array into the collection `slot` declares, where the two differ: `xs.concat(ys)`, `xs.slice(…)` and `xs.filter(…)` answer an array nothing else holds, so the copy
+    * is unobservable. None for any other value.
+    */
+  protected def freshCopy(node: RastNode, slot0: String): Option[String] =
+    val slot = memberIndex.dealias(slot0)
+    val n    = unparenthesized(node)
+    val call = Option.when(n.kind == "CallExpression")(n.children).flatMap(_.headOption).filter(c => c.kind == "PropertyAccessExpression" && c.children.size == 2)
+    val ok   = call.exists { c =>
+      c.children(1).text.exists(Set("concat", "slice", "filter")) &&
+      // `concat` appends a non-array argument as ONE element, which no Scala `concat` does
+      (!c.children(1).text.contains("concat") || n.children.drop(1).forall(a => exprType(a).flatMap(extractElementType).isDefined))
+    }
+    for
+      have <- exprType(n) if ok
+      if extractElementType(have).isDefined && extractElementType(slot).isDefined && baseName(have) != baseName(slot)
+      conv <- if isMutableBuffer(slot) then Some("to(scala.collection.mutable.ArrayBuffer)") else handOverCopies.get(baseName(slot))
+    yield conv
+
+  /** Checks a value at a slot as an argument or a returned value is checked; a fresh array copied there ([[freshCopy]]) is checked by its elements. */
+  protected def checkAtSlot(node: RastNode, slot: String): Unit =
+    if freshCopy(node, slot).isDefined then
+      for have <- exprType(node); he <- extractElementType(have); we <- extractElementType(memberIndex.dealias(slot)) do
+        checkTypeCompatibility(he, we, subtypes = handOverConversions.contains(baseName(memberIndex.dealias(slot))))
+    else exprType(node).foreach(checkTypeCompatibility(_, slot))
 
   /** The local `id` reads, copied into the immutable collection `slot` declares; refused unless the copy is unobservable. */
   protected def handOver(id: RastNode, rendered: String, slot: String): String =

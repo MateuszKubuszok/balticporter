@@ -132,6 +132,9 @@ private[dedicated] class BodyContext(
       case _ if isOptionLike(expectedType) && exprType(node).exists(t => !isOptionLike(t) && t != "Null") =>
         val inner = translateExprAt(node, optionInner(expectedType))
         if isNullableType(expectedType) then s"Nullable($inner)" else s"Some($inner)"
+      // a fresh array nothing else holds is copied into the slot's collection
+      case _ if freshCopy(node, expectedType).isDefined =>
+        s"${translateExpr(node)}.${freshCopy(node, expectedType).get}"
       // a body-local JS array handed to an immutable slot is copied there
       case "Identifier" if exprType(node).exists(isMutableBuffer) && isHandOverSlot(expectedType) =>
         handOver(node, translateExpr(node), expectedType)
@@ -228,7 +231,7 @@ private[dedicated] class BodyContext(
     // Check return type compatibility when both the return type and the
     // expression type are known
     declaredReturnType.foreach { rt =>
-      exprType(node).foreach(argType => checkTypeCompatibility(argType, rt))
+      checkAtSlot(node, rt)
     }
     declaredReturnType match
       case Some(rt) => translateExprAt(node, rt)
@@ -531,7 +534,7 @@ private[dedicated] class BodyContext(
       case _       =>
         translateStatement(node, indent, isLast)
 
-  def translateExpr(node: RastNode): String = at(node)(renderExpr(node))
+  def translateExpr(node: RastNode): String = at(node)(if isPresentRead(node) then s"${renderExpr(node)}.get" else renderExpr(node))
 
   private def renderExpr(node: RastNode): String =
     // `x?.p`, `x?.[i]`, `x?.m()` answer undefined for an absent `x` where the plain read throws: the `?.` is a child token the renderings below never read
@@ -612,7 +615,7 @@ private[dedicated] class BodyContext(
         )
         // a constructor argument is checked against its parameter as a call's is (Settings where a Boolean is expected is refused)
         if named.isEmpty then
-          for (arg, i) <- rawArgs.zipWithIndex; param <- ctorParamTypes.lift(i); argType <- exprType(arg) do checkTypeCompatibility(argType, param.tpe)
+          for (arg, i) <- rawArgs.zipWithIndex; param <- ctorParamTypes.lift(i) do checkAtSlot(arg, param.tpe)
           // more arguments than the constructor takes, or one left out that has no default to stand for JS's `undefined`
           if ctorSchema.get(cls).exists(ps => rawArgs.size > ps.size || ps.drop(rawArgs.size).exists(!_.hasDefault)) then refuse("callee-arity-mismatch")
         cls match
@@ -1126,12 +1129,7 @@ private[dedicated] class BodyContext(
             if args.length > s.params.length && !isVararg then refuse("callee-arity-mismatch")
             if args.length < s.params.length && !isVararg && omittedArgs(s, args.length).isEmpty then refuse("callee-arity-mismatch")
             // Check argument types against declared parameter types
-            for (arg, i) <- args.zipWithIndex do
-              s.params.lift(i).foreach { param =>
-                exprType(arg).foreach { argType =>
-                  checkTypeCompatibility(argType, param.tpe)
-                }
-              }
+            for (arg, i) <- args.zipWithIndex do s.params.lift(i).foreach(param => checkAtSlot(arg, param.tpe))
           }
           // For predicate methods, translate the callback with truthiness lowering.
           // Infer the element type from the receiver's collection type so the
@@ -1463,12 +1461,7 @@ private[dedicated] class BodyContext(
               val isVararg = s.params.exists(p => p.tpe.contains("*") || p.tpe.startsWith("Seq["))
               if args.length > s.params.length && !isVararg then refuse("callee-arity-mismatch")
               if args.length < s.params.length && !isVararg && omittedArgs(s, args.length).isEmpty then refuse("callee-arity-mismatch")
-              for (arg, i) <- args.zipWithIndex do
-                s.params.lift(i).foreach { param =>
-                  exprType(arg).foreach { argType =>
-                    checkTypeCompatibility(argType, param.tpe)
-                  }
-                }
+              for (arg, i) <- args.zipWithIndex do s.params.lift(i).foreach(param => checkAtSlot(arg, param.tpe))
             }
             val scalaArgs = named.getOrElse(
               calleeSig match
@@ -1486,6 +1479,14 @@ private[dedicated] class BodyContext(
         s"$calleeExpr(${scalaArgs.mkString(", ")})"
 
   private val wrapperClasses = Set("String", "Number", "Boolean")
+
+  // each equality operator, and whether it is the negated one
+  private val equalities = Map(
+    "EqualsEqualsEqualsToken" -> false,
+    "EqualsEqualsToken" -> false,
+    "ExclamationEqualsEqualsToken" -> true,
+    "ExclamationEqualsToken" -> true
+  )
 
   private val relational = Map("LessThanToken" -> "<", "LessThanEqualsToken" -> "<=", "GreaterThanToken" -> ">", "GreaterThanEqualsToken" -> ">=")
 
@@ -1520,6 +1521,9 @@ private[dedicated] class BodyContext(
       // a relational test against a read past the end answers false, as JS's NaN comparison does
       case Some(op) if relational.contains(op) && comparedAbsentRead(children.head, children.last, relational(op)).isDefined =>
         comparedAbsentRead(children.head, children.last, relational(op)).get()
+      // an equality against a read past the end answers what JS's comparison with `undefined` does
+      case Some(op) if equalities.contains(op) && equatedAbsentRead(children.head, children.last, equalities(op)).isDefined =>
+        equatedAbsentRead(children.head, children.last, equalities(op)).get()
       case Some(op) =>
         val lhs = children.head
         val rhs = children.last

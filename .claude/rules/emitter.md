@@ -731,3 +731,16 @@ KIND; this is one about a MEMBER — a `Lowered` kind can translate three fabric
   2^53 - 1 (it had been `Long.MaxValue`); `Number.isInteger` is refused. A call answering `Unit`
   fills no value slot and a tuple slot takes only that tuple (terser's `handleSlash` returned a
   skip's `Unit` and an `AstToken` where `(AstToken, Boolean)` was declared). Translated unchanged.
+- (a) An optional MEMBER read (`this.f`, `x.f`) reads as its value where a guard proves it present:
+  under `if (this.f)`, a ternary's test or after `if (!this.f) <leave>`, and after `if (!this.f) {
+  …; this.f = v }` or `if (this.f == null) …` with `v` present and no else, for the reads that run
+  in evaluation order before any call, construction, store or step, none inside a nested function
+  (it may run later) or a loop holding one (a later turn runs after it). A local or parameter
+  filled that way reads present for the rest of the block. KaTeX's `fetch`, `toText`, rough.js's
+  `random`. A FRESH array (`xs.concat(ys)` of arrays, `slice`, `filter`) at a slot of another
+  collection is copied there (`.to(ArrayBuffer)`, `toVector`, `toArray`): nothing else holds it
+  (KaTeX `styleWrap`). A replacement chosen between literals (`c ? "a" : "b"`) is checked literal
+  by literal (KaTeX `makeVerb`). An unproven read of primitive elements compared with `===`/`!==`
+  answers `lift(i).exists(_ == v)` (JS's undefined equals no value) and `== null` its absence; an
+  unproven Double read as an operand of `-`, `*`, `/`, `%`, `**`, a unary minus or `+` beside a
+  number is `NaN`, which JS computes from undefined. KaTeX 101 -> 105, graphs-commons 58 -> 59.

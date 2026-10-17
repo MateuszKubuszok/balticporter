@@ -139,7 +139,70 @@ abstract private[dedicated] class BodyScope(
     * nothing in the reference saying otherwise, is a `Boolean`: its truthiness is its value, and a Scala type that disagrees fails to compile rather than reading differently.
     */
   protected def exprType(node: RastNode): Option[String] =
-    declaredType(node).orElse(checkerType(node)).map(memberIndex.dealias)
+    val t = declaredType(node).orElse(checkerType(node)).map(memberIndex.dealias)
+    if isPresentRead(node) then t.map(optionInner) else t
+
+  // member reads (`this.f`, `x.f`) a guard proves present, by node identity: each reads as its optional's value
+  private val presentReads = mutable.ArrayBuffer.empty[RastNode]
+
+  /** True for a member read a guard proves present, which renders as the value its optional holds. */
+  protected def isPresentRead(node: RastNode): Boolean = presentReads.exists(_ eq node)
+
+  /** The dotted path a member read names (`this.a.b`, `x.a`), rooted at `this` or a name; None for any other expression. */
+  protected def memberPath(n: RastNode): Option[String] =
+    n.kind match
+      case "ThisKeyword"                                                                            => Some("this")
+      case "Identifier"                                                                             => n.text
+      case "ParenthesizedExpression" if n.children.size == 1                                        => memberPath(n.children.head)
+      case "PropertyAccessExpression" if n.children.size == 2 && n.children(1).kind == "Identifier" =>
+        for root <- memberPath(n.children.head); p <- n.children(1).text yield s"$root.$p"
+      case _ => None
+
+  /** Renders `render` with every read of the optional member `path` in `scope` that runs before anything could change it read as present: reads in evaluation order up to the first call, construction,
+    * store or step, none inside a nested function (it may run later) and none in a loop that holds any of those (a later turn runs after them).
+    */
+  protected def withPresentPath[A](path: String, scope: List[RastNode])(render: => A): A =
+    val found               = mutable.ArrayBuffer.empty[RastNode]
+    var stopped             = false
+    def effect(n: RastNode) =
+      n.kind == "CallExpression" || n.kind == "NewExpression" || n.kind == "DeleteExpression" || n.kind == "AwaitExpression" || n.kind == "YieldExpression" ||
+        n.kind == "TaggedTemplateExpression" || (n.kind == "BinaryExpression" && n.operator.exists(assignmentOperators)) ||
+        ((n.kind == "PrefixUnaryExpression" || n.kind == "PostfixUnaryExpression") && n.operator.exists(o => o == "PlusPlusToken" || o == "MinusMinusToken"))
+    def holdsEffect(n: RastNode): Boolean = effect(n) || n.children.exists(holdsEffect)
+    def visit(n: RastNode):       Unit    =
+      if !stopped then
+        if functionLikeKinds(n.kind) then ()
+        else if loopKinds(n.kind) && holdsEffect(n) then stopped = true
+        else if n.kind == "PropertyAccessExpression" && memberPath(n).contains(path) && !isWriteTarget(n) then found += n
+        else
+          n.children.foreach(visit)
+          if effect(n) then stopped = true
+    scope.foreach(visit)
+    val fresh = found.filterNot(isPresentRead)
+    presentReads ++= fresh
+    try render
+    finally fresh.foreach(f => presentReads.remove(presentReads.indexWhere(_ eq f)))
+
+  private val assignmentOperators = Set(
+    "EqualsToken",
+    "PlusEqualsToken",
+    "MinusEqualsToken",
+    "AsteriskEqualsToken",
+    "SlashEqualsToken",
+    "PercentEqualsToken",
+    "AsteriskAsteriskEqualsToken",
+    "AmpersandEqualsToken",
+    "BarEqualsToken",
+    "CaretEqualsToken",
+    "LessThanLessThanEqualsToken",
+    "GreaterThanGreaterThanEqualsToken",
+    "GreaterThanGreaterThanGreaterThanEqualsToken",
+    "AmpersandAmpersandEqualsToken",
+    "BarBarEqualsToken",
+    "QuestionQuestionEqualsToken"
+  )
+  private val functionLikeKinds = Set("ArrowFunction", "FunctionExpression", "FunctionDeclaration", "MethodDeclaration", "ClassDeclaration", "ClassExpression")
+  private val loopKinds         = Set("ForStatement", "ForInStatement", "ForOfStatement", "WhileStatement", "DoStatement")
 
   private val plainClassName = "[A-Za-z_][A-Za-z0-9_]*".r
 
@@ -764,6 +827,9 @@ abstract private[dedicated] class BodyScope(
       !reassignedNames.contains(n) && !reassignedNames.contains(snakeToCamel(n)) || scope.nonEmpty && !scope.exists(writes(n)) && !writtenInNestedFunction(n)
     val present = id.text.filter(n => id.kind == "Identifier" && (isLocal(n) || entry.params.contains(n)) && stays(n))
     present.map(snakeToCamel).filterNot(unwrappedIds.contains).flatMap(n => exprType(id).filter(isOptionLike).map(n -> _)) match
+      // an optional member read holds where it is read again before anything could change it
+      case None if id.kind == "PropertyAccessExpression" && !isPresentRead(id) && exprType(id).exists(isOptionLike) =>
+        memberPath(id).fold(render)(withPresentPath(_, scope)(render))
       case None           => render
       case Some((n, tpe)) =>
         val saved = localTypes.get(n)
@@ -853,7 +919,30 @@ abstract private[dedicated] class BodyScope(
         val proven = if leaves then refutedBy(stmt.children.head) else Nil
         // after `if (!x) <leave>` an optional `x` is present for the rest of the block
         val present = Option.when(leaves)(unparenthesized(stmt.children.head)).filter(c => c.kind == "PrefixUnaryExpression" && c.operator.contains("ExclamationToken")).flatMap(_.children.headOption)
-        underNarrowing(proven)(present.fold(translateSequence(rest, indent, isLast))(p => underPresence(p, rest)(translateSequence(rest, indent, isLast))))
+        val filled  = Option.when(stmt.kind == "IfStatement" && stmt.children.size == 2 && !leaves)(stmt).flatMap(filledWhenAbsent)
+        def renderRest() = present.orElse(filled) match
+          case None    => translateSequence(rest, indent, isLast)
+          case Some(p) => underPresence(p, rest)(translateSequence(rest, indent, isLast))
+        underNarrowing(proven)(renderRest())
+
+  /** For `if (!p) { …; p = v }` or `if (p == null) …` with no else, where `v` is a present value: the optional `p`, present after the `if` whichever way it went. */
+  private def filledWhenAbsent(stmt: RastNode): Option[RastNode] =
+    def nullish(n: RastNode) = n.kind == "NullKeyword" || n.kind == "UndefinedKeyword" || (n.kind == "Identifier" && n.text.contains("undefined"))
+    val tested               = unparenthesized(stmt.children.head) match
+      case c if c.kind == "PrefixUnaryExpression" && c.operator.contains("ExclamationToken")                                                               => c.children.headOption.map(unparenthesized)
+      case c if c.kind == "BinaryExpression" && c.children.size == 2 && c.operator.exists(o => o == "EqualsEqualsToken" || o == "EqualsEqualsEqualsToken") =>
+        if nullish(c.children(1)) then Some(unparenthesized(c.children.head)) else if nullish(c.children.head) then Some(unparenthesized(c.children(1))) else None
+      case _ => None
+    val last = stmt.children(1) match
+      case b if b.kind == "Block" => b.children.lastOption
+      case s                      => Some(s)
+    for
+      p <- tested
+      path <- memberPath(p) if exprType(p).exists(isOptionLike)
+      s <- last if s.kind == "ExpressionStatement"
+      a <- s.children.headOption if a.kind == "BinaryExpression" && a.operator.contains("EqualsToken") && a.children.size == 2
+      if memberPath(a.children.head).contains(path) && exprType(a.children(1)).exists(t => !isOptionLike(t) && t != "Null")
+    yield p
 
   /** The arguments a JS call leaves out, as Scala must still pass them: a parameter with a default is skipped, an optional one is passed absent by name (JS passes `undefined`), and any other missing
     * one leaves the call untranslatable (`None`).
