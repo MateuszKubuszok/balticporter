@@ -192,30 +192,47 @@ object ReferencePolicy:
     def isTypeParamTyped(p: Tree.ValDef, tparams: Set[SymId]): Boolean = p.tpt.tpe match
       case TypeRepr.TypeRef(_, s) => tparams(s)
       case _                      => false
+
+    /** how well a reference declaration's parameter types match java's, slot by slot. */
+    def paramScore(c: SurfaceDecl, params: List[Tree.ValDef], tparams: Set[SymId], static: Boolean): Int =
+      val js = params.map(p => javaSimple(p.tpt.tpe))
+      val tp = params.map(isTypeParamTyped(_, tparams))
+      // a PRIMITIVE java slot also matches the reference's opaque target over it (`setShortcut(int)` is `setShortcut(Key)`),
+      // half as strongly as the same type, so `set(int)` still pairs with a `set(Int)` beside a `set(Seconds)`
+      val pr = params.map(p => prim(p.tpt.tpe))
+      val rs = c.slotTypes(static).map(refSimple)
+      js.zip(rs)
+        .zip(tp)
+        .zip(pr)
+        .map {
+          case (((_, r), true), _) if r.startsWith("$")                     => 2 // a type parameter matches the canonical `$N`
+          case (((Some(j), r), _), p) if j == r || (p && j.capitalize == r) => 2 // java's `int` is the reference's `Int`
+          case (((_, r), _), true) if targetBySimple.contains(r)            => 1
+          case _                                                            => 0
+        }
+        .sum
     def bestByParams(cands: List[SurfaceDecl], params: List[Tree.ValDef], tparams: Set[SymId] = Set.empty, static: Boolean = false): List[SurfaceDecl] =
       if cands.size <= 1 then cands
       else
-        val js = params.map(p => javaSimple(p.tpt.tpe))
-        val tp = params.map(isTypeParamTyped(_, tparams))
-        // a PRIMITIVE java slot also matches the reference's opaque target over it (`setShortcut(int)` is `setShortcut(Key)`),
-        // half as strongly as the same type, so `set(int)` still pairs with a `set(Int)` beside a `set(Seconds)`
-        val pr     = params.map(p => prim(p.tpt.tpe))
-        val scored = cands.map { c =>
-          val rs = c.slotTypes(static).map(refSimple)
-          c -> js
-            .zip(rs)
-            .zip(tp)
-            .zip(pr)
-            .map {
-              case (((_, r), true), _) if r.startsWith("$")                     => 2 // a type parameter matches the canonical `$N`
-              case (((Some(j), r), _), p) if j == r || (p && j.capitalize == r) => 2 // java's `int` is the reference's `Int`
-              case (((_, r), _), true) if targetBySimple.contains(r)            => 1
-              case _                                                            => 0
-            }
-            .sum
-        }
-        val top = scored.map(_._2).max
+        val scored = cands.map(c => c -> paramScore(c, params, tparams, static))
+        val top    = scored.map(_._2).max
         scored.filter(_._2 == top).map(_._1)
+
+    /** the java access a reference declaration can stand for: the reference records no plain `private` member. */
+    def accessOf(s: Symbol): String =
+      if s.flags.isProtected then "protected" else if s.flags.isPrivate || s.flags.isPackagePrivate then "private" else "public"
+
+    /** the candidates a java SIBLING overload of the same arity does not claim first: a sibling whose parameters match a candidate better, or as well and with the candidate's own access where this
+      * method's differs, is its java counterpart — so one reference overload never spells two java ones.
+      */
+    def unclaimedBySiblings(ms: Symbol, d: Tree.DefDef, siblings: List[(Symbol, Tree.DefDef)], cands: List[SurfaceDecl], tparams: Set[SymId]): List[SurfaceDecl] =
+      cands.filterNot { c =>
+        val own = paramScore(c, d.paramss.flatten, tparams, ms.flags.isStatic)
+        siblings.exists { (ss, sd) =>
+          val other = paramScore(c, sd.paramss.flatten, tparams ++ sd.tparams.map(_.symbol), ss.flags.isStatic)
+          other > own || (other == own && accessOf(ss) == c.accessLevel && accessOf(ms) != c.accessLevel)
+        }
+      }
     def nullWrapped(refType: String): Boolean =
       NullWrappers.exists(w => refType.startsWith(w + "[")) || refType.endsWith("| Null") || refType.endsWith("|Null")
 
@@ -315,6 +332,8 @@ object ReferencePolicy:
           else
             // which java NAMES are overloaded here: their rows are keyed by descriptor
             val nameCounts = cd.body.collect { case d: Tree.DefDef => program.symbolOf(d.symbol).map(_.name) }.flatten.groupBy(identity).view.mapValues(_.size).toMap
+            def javaOverloads(ms: Symbol, arity: Int): List[(Symbol, Tree.DefDef)] =
+              cd.body.collect { case d: Tree.DefDef if d.paramss.flatten.size == arity => program.symbolOf(d.symbol).filter(_.name == ms.name).map(_ -> d) }.flatten
             cd.body.foreach {
               case d: Tree.DefDef =>
                 program.symbolOf(d.symbol).filter(s => !s.name.contains('$') && s.name != "<init>").foreach { ms =>
@@ -390,8 +409,10 @@ object ReferencePolicy:
                     if ms.flags.isStatic && n >= 1 then lookup(mp, "def", nm, n - 1, pkg).map(_.filter(_.receiver.nonEmpty)).filter(_.nonEmpty) else scala.None
                   lookupMethod(mp, ms.name, n, pkg).orElse(renamedTo.flatMap(lookupMethod(mp, _, n, pkg))).orElse(asExtension(ms.name)).orElse(renamedTo.flatMap(asExtension)) match
                     case Some(cands) =>
-                      val tps = d.tparams.map(_.symbol).toSet ++ cd.tparams.map(_.symbol).toSet
-                      agree(ms, bestByParams(cands, d.paramss.flatten, tps, ms.flags.isStatic), methodRows(d, ms, overloaded, _))
+                      val tps      = d.tparams.map(_.symbol).toSet ++ cd.tparams.map(_.symbol).toSet
+                      val siblings = if overloaded then javaOverloads(ms, n).filterNot(_._1.id == ms.id) else Nil
+                      val mine     = unclaimedBySiblings(ms, d, siblings, cands, tps)
+                      if mine.nonEmpty then agree(ms, bestByParams(mine, d.paramss.flatten, tps, ms.flags.isStatic), methodRows(d, ms, overloaded, _))
                     case None =>
                       // a `Class<T>` parameter the reference turned into a `[T: ClassTag]` bound: its def
                       // sits at the java name (or the renamed one) one parameter short, the tag in its

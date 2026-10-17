@@ -217,6 +217,12 @@ map and says so quietly. The `port-report/<main class>/` directory is the MEASUR
   kept `java.util` in 32 of its 130 files cost `27 -> 47` errors, then `27 -> 51` turned off, because
   a hand port keeps a JDK type consistent by editing every caller and a mechanical port that exempts
   some declarations just splits the call graph.
+- (a) **One reference overload spells ONE java overload.** The reference records no plain-`private`
+  member, so a java `private` overload sharing a public sibling's name and arity was paired with
+  the sibling's reference declaration and took its spelling (a `load(Animation, …)` parameter
+  derived the sibling's `Nullable[ArrayBuffer[…]]`); the two overloads then clashed in erasure and
+  NEITHER was retyped. A java sibling whose parameters match the candidate better, or as well and
+  with the candidate's own access, claims it first. gltf hand-suite errors 20 -> 19.
 - **Divergences**: `divergence-investigator` (`.claude/agents/divergence-investigator.md`), one row
   per invocation, reads the reference repo's git history, `docs/` and `.rescale/data/*.tsv`.
   `justified` names the rule or injection to carry. `unjustified` splits by KIND: BEHAVIOUR or

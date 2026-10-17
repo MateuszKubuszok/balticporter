@@ -406,6 +406,28 @@ class ReferencePolicySpec extends FunSuite:
     assert(clue(nullables).exists(_.contains("regions")), r.policy.rows.mkString("\n"))
   }
 
+  test("a private java overload never takes the spelling of the public sibling the reference holds at its arity") {
+    val javaSrc2 =
+      """package com.example.gfx;
+        |public class Loader {
+        |  public void load(java.util.List<String> all, int depth) { }
+        |  private String load(String one, int depth) { return one; }
+        |}
+        |""".stripMargin
+    val ref =
+      """package sge.gfx
+        |import lowlevel.Nullable
+        |class Loader {
+        |  def load(all: Nullable[Seq[String]], depth: Int): Unit = ()
+        |}
+        |""".stripMargin
+    val p         = SpoonTir.fromSource(javaSrc2)
+    val r         = ReferencePolicy.derive(p, refDecls(ref), p.units.map(_.symbol).toSet, Map.empty, Set.empty, Set.empty)
+    val nullables = r.policy.rows.filter(_.family == DerivedPolicy.Family.NullableMember).map(_.upstream)
+    assert(clue(nullables).exists(_.endsWith("#all")), r.policy.rows.mkString("\n"))
+    assert(!nullables.exists(_.endsWith("#one")), r.policy.rows.mkString("\n"))
+  }
+
   test("a reference constructor with a trailing default answers the shorter java arity too") {
     val javaSrc2 =
       """package com.example.gfx;
