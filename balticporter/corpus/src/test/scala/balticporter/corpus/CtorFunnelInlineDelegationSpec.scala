@@ -401,3 +401,29 @@ class CtorFunnelInlineDelegationSpec extends munit.FunSuite:
     assert(!clue(header).matches(""".*skin\$.*skin\$.*"""), "no repeated parameter name")
     assert(clue(OmissionCheck.droppedSuperArgs(twoPbProgram)).nonEmpty, "the refusal is counted")
   }
+
+  // ---- (i) A parent with SEVERAL roots, the child's chains all reaching ONE of them ----
+
+  private val multiRootSrc =
+    """package demo;
+      |public class MultiBase {
+      |  int n;
+      |  String[] ids;
+      |  public MultiBase(int n, String... ids) { this.n = n; this.ids = ids; }
+      |  public MultiBase(int n) { this(n, (String[]) null); }
+      |  public MultiBase(String s, boolean deep) { this.n = s.length(); }
+      |}
+      |public class MultiSub extends MultiBase {
+      |  public MultiSub(int n) { super(n); }
+      |  public MultiSub(int n, String... ids) { super(n, ids); }
+      |}
+      |""".stripMargin
+
+  private lazy val multiRootProgram = Pipeline.run(SpoonTir.fromSource(multiRootSrc), Nil)
+  private lazy val multiRootOut     = new TirEmitter(multiRootProgram).emit
+
+  test("(i) child chains converging on one of the parent's several roots synthesise at that root") {
+    val header = multiRootOut.linesIterator.find(_.contains("class MultiSub")).getOrElse("")
+    assert(clue(header).contains("extends demo.MultiBase(sup$0"), multiRootOut)
+    assertEquals(clue(OmissionCheck.droppedSuperArgs(multiRootProgram)).count(_.owner.contains("MultiSub")), 0)
+  }

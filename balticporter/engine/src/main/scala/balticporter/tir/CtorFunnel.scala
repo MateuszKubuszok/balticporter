@@ -1769,10 +1769,14 @@ object CtorFunnel:
     val parentCd    = program.definitionOf(parentSym).collect { case c: Tree.ClassDef => c }.getOrElse(return scala.None)
     val parentCtors = ctorsOf(program, parentCd.body)
     val parentRoots = parentCtors.filterNot(delegatesToThis(program, _))
-    // multiple parent roots with a synthesised parent plan: resolve through the plan.
-    if parentRoots.sizeIs != 1 then return resolvedThroughParentPlan(program, cd, roots, calls, parentSym, parentCd, parentPlanOf)
-    val parentRoot    = parentRoots.head
-    val parentRootSym = parentRoot.symbol
+    // several parent roots: the one every child root's delegation chain reaches, else through a synthesised parent plan
+    val parentRootSym =
+      if parentRoots.sizeIs == 1 then parentRoots.head.symbol
+      else
+        val reached = calls.map((target, _) => delegationRoot(program, target, depth = 0)).distinct
+        reached match
+          case List(Some(r)) if parentRoots.exists(_.symbol == r) => r
+          case _                                                  => return resolvedThroughParentPlan(program, cd, roots, calls, parentSym, parentCd, parentPlanOf)
 
     // for each dependent root, compute the effective args that reach the parent root
     val resolved = roots.zip(calls).map { case (dependentRoot, (target, superArgs)) =>
@@ -1927,6 +1931,16 @@ object CtorFunnel:
         }
         // no post-body: the parent plan already handles its own post-body internally
         Some(ResolvedResult(SymId.None, argsMap, Map.empty, Nil, Nil, resolvedFormals = Some(parentFormals)))
+
+  /** The constructor a `this(...)` chain from `ctor` ends at — the first one delegating to no sibling. */
+  private def delegationRoot(program: Program, ctor: SymId, depth: Int): Option[SymId] =
+    if depth > 6 then scala.None
+    else
+      program.definitionOf(ctor).collect { case d: Tree.DefDef => d }.flatMap { d =>
+        headStmt(d) match
+          case Some(Tree.Apply(Tree.Select(r, m, _, _), _, _, _, _)) if isInitName(program, m) && !r.isInstanceOf[Tree.Super] => delegationRoot(program, m, depth + 1)
+          case _                                                                                                              => Some(ctor)
+      }
 
   /** Effective args reaching the parent root, un-substituted post-body, and post-body param dependencies for synthesised parameter creation.
     */

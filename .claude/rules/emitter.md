@@ -147,6 +147,11 @@ Detail for `CLAUDE.md` §4.55, §4.56, §4.57, §4.575, §4.58, §4.59 and §4.6
   site is `OverrideGraph` (see `.claude/rules/collections.md`).
 - **A refusal predicate reads a SHAPE** (`CtorFunnel.supersedes`): read the lane as
   a population; MAY-assign on the prologue side, MUST-assign on the replay side.
+- A child whose constructors call different parent constructors is synthesised at the parent root
+  every child chain REACHES, not only at a parent with ONE root: gltf's `ModelInstanceHack(model)` /
+  `(model, ids…)` both reach `ModelInstance(model, transform, ids…)`, but the parent's other roots
+  sent it to the replay, which a private base member refused, and both `super(args)` were dropped
+  (the ids were ignored, 4 hand tests). Kind (a). gltf super(args) dropped 2 -> 0.
 - **An UNOWNED symbol under the port's own prefix is renamed only where the FRONTEND RESOLVED no
   declaration for its TYPE, or the PORT SUPPLIES the name.** The phase moved every symbol under a
   prefix covering an owned symbol, for the replacements a port ships (8 errors without it) — and
