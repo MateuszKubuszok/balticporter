@@ -744,3 +744,11 @@ KIND; this is one about a MEMBER — a `Lowered` kind can translate three fabric
   answers `lift(i).exists(_ == v)` (JS's undefined equals no value) and `== null` its absence; an
   unproven Double read as an operand of `-`, `*`, `/`, `%`, `**`, a unary minus or `+` beside a
   number is `NaN`, which JS computes from undefined. KaTeX 101 -> 105, graphs-commons 58 -> 59.
+- (b) Three consumer policies, each empty by default: `memberRenames` keyed by class
+  (`AstToken.type` -> `tokenType`), read along the receiver's ancestry, since a global `type`
+  rename broke the classes spelling it `` `type` ``; `JsConventions.truthiness`, the reference's
+  method answering the JS truthiness of a value of no single type (`CompressorLike.option` ->
+  `optionBool`); `JsConventions.flattenedBindings`, an enclosing function's object-literal binding
+  the reference spread into the enclosing class (terser's tokenizer and parser state `S`), whose
+  `S.f` reads the class's member, refused where a local shadows it or the class declares none.
+  graphs-commons 59 -> 60, terser 41 -> 52; enclosing-function-binding refusal sites 340 -> 147.

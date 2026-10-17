@@ -384,6 +384,9 @@ abstract private[dedicated] class BodyScope(
           if node.children.size >= 2 && node.children.last.text.contains("length") &&
             exprType(node.children.head).exists(t => t == "String" || extractElementType(t).isDefined) =>
         Some("Int")
+      // a field of a binding flattened into the enclosing class is that class's member
+      case "PropertyAccessExpression" if flattenedMember(node).isDefined =>
+        flattenedMember(node).flatten.flatMap(m => enclosingClass.flatMap(memberIndex.memberType(_, m)))
       // `p.f` where `p`'s declared type is a class whose constructor declares `f`
       case "PropertyAccessExpression" if node.children.size >= 2 =>
         val field = node.children.last.text.getOrElse("")
@@ -695,6 +698,19 @@ abstract private[dedicated] class BodyScope(
       i <- intLiteral(idx)
       field <- fields.lift(i)
     yield (cls, field)
+
+  /** The member of the enclosing class that `S.f` reads, where `S` is an enclosing function's binding the consumer names as flattened into that class (`JsConventions.flattenedBindings`): `Some(None)`
+    * where the class declares no such member, None where `node` is no such read.
+    */
+  protected def flattenedMember(node: RastNode): Option[Option[String]] =
+    val c = node.children
+    if node.kind != "PropertyAccessExpression" || c.size != 2 || c.head.kind != "Identifier" || c(1).kind != "Identifier" then None
+    else
+      for
+        s <- c.head.text if conventions.flattenedBindings(s) && outerBinding(s).isDefined
+        cls <- enclosingClass
+        p <- c(1).text
+      yield (memberRenames.get(s"$cls.$p").toList ++ List(memberRenames.getOrElse(snakeToCamel(p), snakeToCamel(p)), snakeToCamel(p), p)).find(memberIndex.hasMember(cls, _))
 
   /** A name an enclosing JS function binds and this body does not: `Some(Some(m))` when the class the body is emitted into declares it as `m`, `Some(None)` when nothing can hold it, `None` for a name
     * no enclosing function binds. Such a name shadows any module-level one, so it is never resolved there.

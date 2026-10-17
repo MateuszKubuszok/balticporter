@@ -93,6 +93,8 @@ private[dedicated] class BodyContext(
         translateExpr(node) // these already handle truthiness internally
       case "ElementAccessExpression" if absentFalsyRead(node).isDefined =>
         absentFalsyRead(node).get()
+      case "CallExpression" if truthTwin(node).isDefined =>
+        translateExpr(truthTwin(node).get)
       case _ =>
         exprType(node) match
           case Some(tpe) if tpe != "Boolean" =>
@@ -648,6 +650,8 @@ private[dedicated] class BodyContext(
       // an absent element is `undefined`, so `!xs[i]` holds for it
       case "PrefixUnaryExpression" if node.operator.contains("ExclamationToken") && node.children.headOption.flatMap(absentFalsyRead).isDefined =>
         s"!(${node.children.headOption.flatMap(absentFalsyRead).get()})"
+      case "PrefixUnaryExpression" if node.operator.contains("ExclamationToken") && node.children.headOption.flatMap(truthTwin).isDefined =>
+        s"!(${translateExpr(node.children.headOption.flatMap(truthTwin).get)})"
       case "PrefixUnaryExpression" =>
         val children = node.children
         val operand  = if children.nonEmpty then translateExpr(children.head) else "???"
@@ -934,6 +938,16 @@ private[dedicated] class BodyContext(
           refuse("js-builtin")
           s"Number.$prop"
 
+    // a field of a binding flattened into the enclosing class reads that class's member, unless a local shadows it
+    flattenedMember(node).foreach { member =>
+      member match
+        case None                                                                        => refuse("wrong-member-access")
+        case Some(m) if isLocal(m) || entry.params.contains(m) || localNames.contains(m) => refuse("enclosing-function-binding")
+        case _                                                                           => ()
+      val m = member.getOrElse(snakeToCamel(prop))
+      return if scalaKeywords.contains(m) then s"`$m`" else m
+    }
+
     // this.x -> check apiLookup first, then translate known properties.
     // When the member index knows the class, validate the property.
     if obj.kind == "ThisKeyword" then
@@ -942,7 +956,7 @@ private[dedicated] class BodyContext(
         case Some((tag, scalaTag)) if tag == prop => s"$thisBinding.$scalaTag"
         case _                                    =>
           val camel     = snakeToCamel(prop)
-          val scalaProp = memberRenames.getOrElse(camel, memberRenames.getOrElse(prop, apiLookup.getOrElse(prop, camel)))
+          val scalaProp = classRename(nodeScalaType, prop).getOrElse(memberRenames.getOrElse(camel, memberRenames.getOrElse(prop, apiLookup.getOrElse(prop, camel))))
           if !apiLookup.contains(prop) && !knownSafeProperties.contains(prop) then
             if memberIndex.knowsType(nodeScalaType) then
               if !memberIndex.hasMember(nodeScalaType, scalaProp) && !memberIndex.hasMember(nodeScalaType, camel) && !memberIndex.hasMember(nodeScalaType, prop) then refuse("wrong-member-access")
@@ -983,7 +997,7 @@ private[dedicated] class BodyContext(
           case Some(t) =>
             val baseType = t.takeWhile(c => c != '[' && c != ' ')
             if memberIndex.knowsType(baseType) then
-              declaredSpelling = List(effectiveProp, snakeToCamel(prop), prop).find(memberIndex.hasMember(baseType, _))
+              declaredSpelling = (classRename(baseType, prop).toList ++ List(effectiveProp, snakeToCamel(prop), prop)).find(memberIndex.hasMember(baseType, _))
               if declaredSpelling.isEmpty then refuse("wrong-member-access")
             else if isSpecificClassType(t) || Set("Any", "AnyRef", "Object")(baseType) then refuse("wrong-member-access")
           case None =>
@@ -1005,6 +1019,20 @@ private[dedicated] class BodyContext(
         case Some(p)                       => s"$objExpr.${if scalaKeywords.contains(p) then s"`$p`" else p}"
         case None if renamedProp.isDefined => s"$objExpr.${renamedProp.get}"
         case None                          => translatePropOnExpr(objExpr, prop)
+
+  /** `recv.m(args)` as the call of the method the consumer names as its truthiness (`JsConventions.truthiness`, keyed by the receiver's class or an ancestor), with the same receiver and arguments. */
+  private def truthTwin(node: RastNode): Option[RastNode] =
+    val callee = node.children.headOption.filter(c => node.kind == "CallExpression" && c.kind == "PropertyAccessExpression" && c.children.size == 2)
+    for
+      c <- callee
+      m <- c.children(1).text
+      cls <- if c.children.head.kind == "ThisKeyword" then Some(nodeScalaType).filter(_.nonEmpty) else exprType(c.children.head).map(baseName)
+      twin <- memberIndex.ancestry(cls).iterator.flatMap(a => conventions.truthiness.get(s"$a.$m")).nextOption()
+    yield node.copy(children = c.copy(children = List(c.children.head, c.children(1).copy(text = Some(twin)))) :: node.children.drop(1))
+
+  // a rename the consumer keys by class (`Token.type` -> `tokenType`), for the receiver's class or the nearest ancestor naming one
+  private def classRename(cls: String, prop: String): Option[String] =
+    if cls.isEmpty then None else memberIndex.ancestry(cls).iterator.flatMap(c => memberRenames.get(s"$c.$prop")).nextOption()
 
   /** Translate a property access on an already-translated object expression. */
   private def translatePropOnExpr(objExpr: String, prop: String): String =
@@ -1649,6 +1677,7 @@ private[dedicated] class BodyContext(
           val field = lhs.children.last.text.getOrElse("")
           val owner =
             if lhs.children.head.kind == "ThisKeyword" then Some(nodeScalaType)
+            else if flattenedMember(lhs).isDefined then enclosingClass
             else exprType(lhs.children.head).map(_.takeWhile(c => c != '[' && c != ' '))
           owner.filter(memberIndex.knowsType).foreach { t =>
             if !List(field, snakeToCamel(field)).exists(memberIndex.isMutable(t, _)) then refuse("assign-to-immutable-field")

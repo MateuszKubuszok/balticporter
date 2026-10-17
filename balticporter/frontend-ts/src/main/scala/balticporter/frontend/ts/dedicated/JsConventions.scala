@@ -15,14 +15,21 @@ package balticporter.frontend.ts.dedicated
   * @param tupleRecords
   *   a class the reference declares where JS writes a fixed-length array, with the field each position became: `p[0]` reads the first field, `[a, b]` at the class's slot builds it and `const [a, b] =
   *   p` binds its fields; the class's constructor must take exactly those fields in that order
+  * @param truthiness
+  *   a method answering a value of no single type (`Class.method`) and the reference's method answering that value's JS truthiness with the same arguments: `if (c.option("x"))` reads
+  *   `c.optionBool("x")`
+  * @param flattenedBindings
+  *   a name an enclosing JS function binds to an object literal whose fields the reference made the enclosing class's own: `S.pos` reads the class's `pos`
   */
 final case class JsConventions(
-  classPrefix:    Option[(String, String)] = None,
-  rootClass:      Option[String] = None,
-  typeTag:        Option[(String, String)] = None,
-  nodeFactories:  Set[String] = Set.empty,
-  methodRewrites: Map[String, String] = Map.empty,
-  tupleRecords:   Map[String, List[String]] = Map.empty
+  classPrefix:       Option[(String, String)] = None,
+  rootClass:         Option[String] = None,
+  typeTag:           Option[(String, String)] = None,
+  nodeFactories:     Set[String] = Set.empty,
+  methodRewrites:    Map[String, String] = Map.empty,
+  tupleRecords:      Map[String, List[String]] = Map.empty,
+  truthiness:        Map[String, String] = Map.empty,
+  flattenedBindings: Set[String] = Set.empty
 ):
 
   /** True for a JS name spelled as one of the library's own classes. */
