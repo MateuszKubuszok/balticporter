@@ -670,12 +670,18 @@ abstract private[dedicated] class BodyScope(
     * argument-type-mismatch.
     */
   protected def checkTypeCompatibility(have0: String, want0: String, subtypes: Boolean = true): Unit =
-    val have     = memberIndex.dealias(have0)
-    val want     = memberIndex.dealias(want0)
-    val haveBase = baseName(have)
-    val wantBase = baseName(want)
+    val have             = memberIndex.dealias(have0)
+    val want             = memberIndex.dealias(want0)
+    val haveBase         = baseName(have)
+    val wantBase         = baseName(want)
+    def tuple(t: String) = t.trim.startsWith("(")
+    // a call answering nothing (JS's `undefined`) fills no slot that wants a value, and a tuple slot takes only that very tuple
+    if haveBase == "Unit" && !Set("Unit", "Any", "AnyVal")(wantBase) then refuse("unit-at-value-slot")
+    else if (tuple(have) || tuple(want)) && have.filterNot(_.isWhitespace) != want.filterNot(_.isWhitespace) && !Set("Any", "AnyRef", "Null", "Nothing")(haveBase) &&
+      !Set("Any", "AnyRef")(wantBase) && !isOptionLike(want)
+    then refuse("argument-type-mismatch:tuple")
     // a class the reference declares extending the slot's, at a slot that admits a subtype (a covariant element's or none at all)
-    if subtypes && haveBase != wantBase && memberIndex.knowsType(haveBase) && memberIndex.ancestry(haveBase).contains(wantBase) && !want.contains('[') then ()
+    else if subtypes && haveBase != wantBase && memberIndex.knowsType(haveBase) && memberIndex.ancestry(haveBase).contains(wantBase) && !want.contains('[') then ()
     else if wantBase == "Any" || wantBase == "AnyRef" || haveBase == "Any" ||
       haveBase == "Nothing" || wantBase == "Nothing" || haveBase == "Null"
     then ()

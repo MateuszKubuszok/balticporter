@@ -51,7 +51,8 @@ private[dedicated] class BodyContext(
     with BodyArrays
     with BodySwitch
     with BodyLocals
-    with BodyLoops:
+    with BodyLoops
+    with BodyTypeTests:
   /** Translate a JS expression used as a condition (if, while, ternary). Applies truthiness lowering when the operand has a known non-Boolean type.
     */
   protected def translateCondition(node: RastNode): String = at(node)(renderCondition(node))
@@ -761,10 +762,9 @@ private[dedicated] class BodyContext(
           case _                      => "\"\""
 
       case "TypeOfExpression" =>
-        val operand = node.children.headOption.map(translateExpr).getOrElse("???")
-        // typeof x -> a runtime type check helper; emitted as descriptive comment
-        // In boolean context (typeof x === "string") this is rewritten in BinaryExpression
-        s"""($operand match { case _: String => "string"; case _: Double | _: Int => "number"; case _: Boolean => "boolean"; case null => "undefined"; case _ => "object" })"""
+        // one Scala null stands for JS's null ("object") and undefined ("undefined"), and no Scala type test tells a function or an object apart
+        refuse("typeof-value")
+        "???"
 
       case "TypeAssertionExpression" | "AsExpression" =>
         // Type assertions: just pass through the expression
@@ -922,11 +922,14 @@ private[dedicated] class BodyContext(
     // Number.x
     if obj.kind == "Identifier" && obj.text.contains("Number") then
       return prop match
-        case "MAX_SAFE_INTEGER" => "Long.MaxValue"
+        // 2^53 - 1, a JS number like every other
+        case "MAX_SAFE_INTEGER" => "9007199254740991.0"
         case "isNaN"            => "java.lang.Double.isNaN"
         case "isFinite"         => "java.lang.Double.isFinite"
-        case "isInteger"        => "/* Number.isInteger */ ((_: Any) match { case n: Double => n == n.floor; case _ => false })"
-        case _                  => s"Number.$prop"
+        case _                  =>
+          // `isInteger` holds for an integral number of any width and no infinity, `MIN_VALUE` is the least POSITIVE number: no one-word Scala namesake answers alike
+          refuse("js-builtin")
+          s"Number.$prop"
 
     // this.x -> check apiLookup first, then translate known properties.
     // When the member index knows the class, validate the property.
@@ -1482,6 +1485,8 @@ private[dedicated] class BodyContext(
         val scalaArgs  = args.map(translateExpr)
         s"$calleeExpr(${scalaArgs.mkString(", ")})"
 
+  private val wrapperClasses = Set("String", "Number", "Boolean")
+
   private val relational = Map("LessThanToken" -> "<", "LessThanEqualsToken" -> "<=", "GreaterThanToken" -> ">", "GreaterThanEqualsToken" -> ">=")
 
   private def translateBinaryExpr(node: RastNode): String =
@@ -1496,19 +1501,21 @@ private[dedicated] class BodyContext(
           val lhs     = translateExpr(instChildren.head)
           val rhs     = instChildren(1)
           val rhsName = rhs.text.getOrElse(rhs.children.headOption.flatMap(_.text).getOrElse("Any"))
-          if conventions.isClassName(rhsName) then
+          // a JS wrapper object (`new String("x")`) has no Scala counterpart: every string, number or boolean the body holds is a primitive, which no wrapper class has as an instance
+          if wrapperClasses(rhsName) && rhs.kind == "Identifier" then s"{ val _ = $lhs; false }"
+          else if conventions.isClassName(rhsName) then
             // one of the library's own classes -- compile-time isInstanceOf
             s"$lhs.isInstanceOf[${memberIndex.testable(conventions.scalaClassName(rhsName))}]"
-          else if rhsName.head.isUpper && !scalaKeywords.contains(rhsName) then
-            // Capitalized non-keyword -- likely a class name; a generic one is tested with wildcards
+          else if rhsName.head.isUpper && !scalaKeywords.contains(rhsName) && memberIndex.knowsType(rhsName) then
+            // a class the reference declares; a generic one is tested with wildcards
             s"$lhs.isInstanceOf[${memberIndex.testable(rhsName)}]"
           else
-            // Runtime class reference (e.g., a function parameter) -- use isInstance
-            val scalaRhs = translateExpr(rhs)
-            s"$scalaRhs.isInstance($lhs)"
+            // a JS built-in (`String`, `Object`, `Error`, `Map`) has no Scala class answering alike (a primitive string is no `String` instance in JS), and a constructor held in a value has no test
+            refuse("instanceof-unknown-class")
+            "???"
         else
-          val lhs = translateExpr(children.head)
-          s"$lhs.isInstanceOf[Any] /* instanceof */"
+          refuse("instanceof-unknown-class")
+          "???"
 
       // a relational test against a read past the end answers false, as JS's NaN comparison does
       case Some(op) if relational.contains(op) && comparedAbsentRead(children.head, children.last, relational(op)).isDefined =>
@@ -1546,38 +1553,10 @@ private[dedicated] class BodyContext(
             return s"${translateExpr(recv)}.${conventions.typeTag.get._2} ${if isEq then "==" else "!="} \"${escapeString(tag)}\""
           }
 
-        // typeof X === "type" -> X.isInstanceOf[Type]
-        if isEq && lhs.kind == "TypeOfExpression" then
-          val typeofOperand = lhs.children.head
-          // TS narrows a union by the test; Scala does not, so a later use of the narrowed operand would not typecheck
-          if exprType(typeofOperand).exists(_.contains("|")) then refuse("typeof-narrowing")
-          val operandExpr = translateExpr(typeofOperand)
-          val typeStr     = rhs.value match
-            case Some(RastValue.Str(s)) => s
-            case _                      => "object"
-          return typeStr match
-            case "string"    => s"$operandExpr.isInstanceOf[String]"
-            case "number"    => s"$operandExpr.isInstanceOf[Double]"
-            case "boolean"   => s"$operandExpr.isInstanceOf[Boolean]"
-            case "function"  => s"$operandExpr.isInstanceOf[Function[?, ?]]"
-            case "undefined" => s"($operandExpr == null)"
-            case "object"    => s"($operandExpr != null && !$operandExpr.isInstanceOf[Double] && !$operandExpr.isInstanceOf[String] && !$operandExpr.isInstanceOf[Boolean])"
-            case _           => s"$operandExpr.isInstanceOf[$typeStr]"
-
-        // typeof X !== "type" -> !X.isInstanceOf[Type]
-        if isNe && lhs.kind == "TypeOfExpression" then
-          val typeofOperand = lhs.children.head
-          val operandExpr   = translateExpr(typeofOperand)
-          val typeStr       = rhs.value match
-            case Some(RastValue.Str(s)) => s
-            case _                      => "object"
-          return typeStr match
-            case "string"    => s"!$operandExpr.isInstanceOf[String]"
-            case "number"    => s"!$operandExpr.isInstanceOf[Double]"
-            case "boolean"   => s"!$operandExpr.isInstanceOf[Boolean]"
-            case "function"  => s"!$operandExpr.isInstanceOf[Function[?, ?]]"
-            case "undefined" => s"($operandExpr != null)"
-            case _           => s"!$operandExpr.isInstanceOf[$typeStr]"
+        if (isEq || isNe) && (lhs.kind == "TypeOfExpression" || rhs.kind == "TypeOfExpression") then
+          val (tested, tag) = if lhs.kind == "TypeOfExpression" then (lhs, rhs) else (rhs, lhs)
+          val test          = typeofTest(tested.children.head, tag)
+          return if isEq then test else s"!$test"
 
         // JS `x && y` and `x || y` on a non-Boolean operand are truthiness
         // short-circuits, not boolean logic. The lowering depends on the

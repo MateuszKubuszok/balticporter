@@ -721,3 +721,13 @@ KIND; this is one about a MEMBER — a `Lowered` kind can translate three fabric
   compared the wrapper, so rough.js's `o.fill !== NOS` had been emitted always true (in bodies
   declined for other reasons). Any other optional-against-value comparison is refused
   (`optional-comparison`).
+- (a) `typeof x === "number"` holds for a number of ANY Scala width (`Byte` to `Double`, tested on
+  `(x: Any)`; it had been `isInstanceOf[Double]`, false for an `Int`), either side and `!==`
+  alike; `"undefined"`, `"object"`, `"function"` and every other tag, and `typeof` as a value, are
+  refused, since one Scala null stands for JS's null and undefined and no single class is a
+  function. `x instanceof String|Number|Boolean` is false (the port holds no wrapper objects);
+  any other class must be one the reference declares (`Error` and `Map` had been tested as
+  Scala's namesakes, an unknown right side as `isInstanceOf[Any]`). `Number.MAX_SAFE_INTEGER` is
+  2^53 - 1 (it had been `Long.MaxValue`); `Number.isInteger` is refused. A call answering `Unit`
+  fills no value slot and a tuple slot takes only that tuple (terser's `handleSlash` returned a
+  skip's `Unit` and an `AstToken` where `(AstToken, Boolean)` was declared). Translated unchanged.
