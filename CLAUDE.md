@@ -186,7 +186,8 @@ with the blocking guard hook; this repository enables it too), each named `balti
 `sbt2-client` (before ANY sbt invocation), `generated-code`, `consumer-ci` (before pushing to a
 consumer branch), `root-cause-port` (before any workaround), `cross-platform-port`, `ci-caching`,
 `configure-port`, `customize-port`, `read-port-issues`. A consumer-facing procedure, or a guard rule,
-changes THERE. Engine development (`.claude/skills/`): `debug-port`.
+changes THERE. Engine development (`.claude/skills/`): `debug-port`. Generic sbt-server and Metals
+rules: the `sbt` and `metals` plugins (enabled here); `just metals-*` is the shell-driven Metals.
 
 ## 3.7 A RESEARCH FILE IS NOT A DELIVERABLE
 
@@ -394,6 +395,6 @@ ARTEFACT, which is what §5 depends on seeing.
   (`just <lane>-measure`, `members-unchanged`), and the environment rules (worktree, `sbt --client` with the lane's server dir,
   no `pkill`, launchd for long runs). **The last step of every brief is `sbt --client shutdown` in
   each directory the agent started a server in**: idle worktree servers outlive their agents and
-  exhausted the machine's RAM.
+  exhausted the machine's RAM (the `sbt` plugin's SubagentStop hook misses a lane's own server dir).
 - One subject per wave; one commit per riser; `before->after` in the subject.
 - No subagents unless the brief says so.

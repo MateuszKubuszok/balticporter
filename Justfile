@@ -215,7 +215,7 @@ comment-lint RANGE="":
 # ---------------------------------------------------------------------------------------------
 # Metals MCP server
 # ---------------------------------------------------------------------------------------------
-[doc("start this checkout's Metals MCP server (idempotent, launchd) and write .mcp.json")]
+[doc("start this checkout's Metals MCP server for metals-call (idempotent, launchd); Claude Code's own is the metals plugin's")]
 metals-start:
     scripts/metals-server.sh start
 [doc("stop this checkout's Metals MCP server")]

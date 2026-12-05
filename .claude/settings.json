@@ -5,7 +5,9 @@
   },
   "enabledPlugins": {
     "sbt-kubuszok@kubuszok": true,
-    "baltic-porter@kubuszok": true
+    "baltic-porter@kubuszok": true,
+    "sbt@kubuszok": true,
+    "metals@kubuszok": true
   },
   "permissions": {
     "allow": [
@@ -27,18 +29,5 @@
       "Bash(tail:*)"
     ]
   },
-  "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ -f \"$CLAUDE_PROJECT_DIR/.balticporter/metals.enabled\" ] && bash \"$CLAUDE_PROJECT_DIR/scripts/metals-server.sh\" start >/dev/null 2>&1 || true",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
-  }
+  "disabledMcpjsonServers": ["metals"]
 }

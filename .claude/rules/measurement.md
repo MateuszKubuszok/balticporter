@@ -149,9 +149,9 @@ never a DEFECT (a residue cited as *measured worse*, a LOSS, a WORK ITEM). The a
   co-readers one, in its own commit, first.
 - A dry run priced a warning lane at 1; the live pipeline read 25 (a `TypeRedirectTransform` gave
   24 classes an ancestor outside the program the dry run never walked).
-- Migrator and correlate steps run `sbt -batch` — in a git worktree `sbt --client` can connect to
-  another worktree's server and write run artifacts into the wrong checkout, so each worktree must
-  use its own server directory.
+- Migrator and correlate steps run `sbt --client` — in a git worktree it can connect to another
+  worktree's server and write run artifacts into the wrong checkout, so each worktree must use its
+  own server directory (`SBT_GLOBAL_SERVER_DIR`).
 - GUARD ORDER, every lane: `show_check_report`, `upstream_guard`, then the compile, then
   `error_baseline_guard`, then `full_compiles` (js/native/ref, `BP_FULL`), THEN the suite and its
   `test_outcome_guard`. Run after the suite, `errors-count.{js,native,ref}` were left STALE by the
