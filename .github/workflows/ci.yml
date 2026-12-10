@@ -17,6 +17,36 @@ env:
   JAVA_DISTRIBUTION: "zulu"
 
 jobs:
+  # ─── Landing tools ─────────────────────────────────────────────────
+
+  landing-tools:
+    name: Landing tools
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check required tools
+        run: |
+          set -euo pipefail
+          python3 --version
+          git --version
+          gpg --version
+          gpgconf --version
+          gh --version
+
+      - name: Test SDKMAN launcher with mock tools
+        run: bash scripts/tests/sbt-sdkman-test.sh
+
+      - name: Test engine publication adapter
+        run: python3 -B scripts/tests/landing-engine-adapter-test.py
+
+      - name: Test local batch proof
+        run: python3 -B scripts/tests/landing-batch-test.py
+
+      - name: Test controller with signed temporary repositories
+        run: python3 -B -m unittest discover -s scripts/tests -p test_landing.py -v
+
   # ─── Scalafmt check ────────────────────────────────────────────────
 
   format:

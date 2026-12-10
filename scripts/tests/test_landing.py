@@ -1,0 +1,545 @@
+"""Synthetic repositories and service responses; never use the user's remote or signing key."""
+
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("landing", Path(__file__).parents[1] / "landing.py")
+landing = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(landing)
+
+
+class Remote(landing.Controller):
+    """Explicit fake GitHub/HTTP boundary; all git and signature operations remain real."""
+
+    workflow_head = None
+    workflow_conclusion = "success"
+    checks_conclusion = "success"
+    pr_head = None
+    created = 0
+    interrupted_create = False
+
+    def api(self, node, path):
+        head = self.state["repositories"][node["id"]]["head"]
+        if "actions/workflows/" in path:
+            return [{"workflow_runs": [{"id": 12, "run_attempt": 1,
+                "head_sha": self.workflow_head or head, "status": "completed",
+                "conclusion": self.workflow_conclusion, "event": "push"}]}]
+        if "check-runs" in path:
+            return [{"check_runs": [{"id": 13, "name": "Test", "head_sha": head,
+                                     "status": "completed", "conclusion": self.checks_conclusion}]}]
+        return [{"statuses": []}]
+
+    def gh(self, node, *args):
+        head = self.pr_head or self.state["repositories"][node["id"]]["head"]
+        value = {"number": 1, "headRefOid": head, "state": "OPEN", "url": "fixture:pr/1",
+                 "baseRefName": node["base"], "reviewDecision": "APPROVED", "isCrossRepository": False}
+        if args[:2] == ("pr", "list"):
+            return [value] if self.created else []
+        if args[:2] == ("pr", "view"):
+            return value
+        raise AssertionError(args)
+
+
+class LandingTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gpg"):
+            raise unittest.SkipTest("gpg is required for genuine signature fixtures")
+        cls.keys = tempfile.TemporaryDirectory(prefix="landing-keys-")
+        cls.home = str(Path(cls.keys.name) / "gpg")
+        Path(cls.home).mkdir(mode=0o700)
+        cls.environment = patch.dict(os.environ, {"GNUPGHOME": cls.home})
+        cls.environment.start()
+        result = subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                        "--quick-generate-key", "Landing fixture <fixture@example.invalid>", "ed25519", "sign", "0"],
+                       text=True, capture_output=True)
+        if result.returncode:
+            cls.environment.stop()
+            cls.keys.cleanup()
+            raise RuntimeError(f"Genuine fixture key generation failed: {result.stderr}")
+        keys = subprocess.check_output(["gpg", "--batch", "--with-colons", "--list-secret-keys"], text=True)
+        cls.fingerprint = next(line.split(":")[9] for line in keys.splitlines() if line.startswith("fpr:"))
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["gpgconf", "--homedir", cls.home, "--kill", "gpg-agent"], capture_output=True)
+        cls.environment.stop()
+        cls.keys.cleanup()
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="landing-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.bare = self.root / "remote.git"
+        self.repo = self.root / "work"
+        self.shell(["git", "init", "--bare", str(self.bare)])
+        self.shell(["git", "clone", str(self.bare), str(self.repo)])
+        self.shell(["git", "checkout", "-b", "master"], self.repo)
+        for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
+                           ("user.signingkey", self.fingerprint), ("commit.gpgsign", "true"), ("gpg.format", "openpgp")):
+            self.shell(["git", "config", key, value], self.repo)
+        self.commit("base", "base")
+        self.shell(["git", "push", "origin", "master"], self.repo)
+        self.base = self.oid()
+        self.commit("change", "feature")
+        self.head = self.oid()
+        self.node = {"id": "framework", "kind": "engine", "path": str(self.repo),
+                     "origin": str(self.bare), "github": "fixture/project", "base": "master", "branch": "topic",
+                     "allowed_signers": [self.fingerprint], "gate": [sys.executable, "-c", "print('real gate')"],
+                     "required_platforms": ["jvm"],
+                     "batch_proof": [sys.executable, "-c", "import json,sys; q=json.load(sys.stdin); p={k:{**v,'platforms':v['required_platforms'],'local_publication':{'success':True,'head':v['head'],'version':v['version'],'artifacts':[{'group':'example','artifact':'fixture','version':v['version']}]}} for k,v in q['repositories'].items()}; [v.update(adapter_dependencies={d:{**x,'artifacts':p[d]['local_publication']['artifacts']} for d,x in v['dependencies'].items()}) for v in p.values()]; print(json.dumps({'schema_version':1,'success':True,'repositories':p}))"],
+                     "ci_workflows": ["ci.yml"], "publish_workflow": "release.yml", "required_checks": ["Test"],
+                     "artifacts": [{"repository": "https://example.invalid/snapshots", "group": "example", "artifact": "framework_3"}]}
+        self.config = self.root / "config.json"
+        self.directory = self.root / "run"
+
+    def shell(self, args, cwd=None):
+        return subprocess.check_output(args, cwd=cwd or self.root, stderr=subprocess.STDOUT, text=True).strip()
+
+    def commit(self, name, content, signed=True):
+        (self.repo / name).write_text(content)
+        self.shell(["git", "add", name], self.repo)
+        self.shell(["git", "-c", f"commit.gpgsign={'true' if signed else 'false'}", "commit", "-m", name], self.repo)
+
+    def oid(self):
+        return self.shell(["git", "rev-parse", "HEAD"], self.repo)
+
+    def controller(self, boundary="framework:snapshot", nodes=None):
+        self.config.write_text(json.dumps({"schema_version": 1, "repositories": nodes or [self.node]}))
+        landing.plan(self.config, self.directory, boundary)
+        return Remote(self.directory)
+
+    def pom(self, controller, wrong=False):
+        version = controller.state["repositories"]["framework"]["version"]
+        content = (f'<project xmlns="http://maven.apache.org/POM/4.0.0"><groupId>example</groupId>'
+                   f'<artifactId>framework_3</artifactId><version>{"wrong" if wrong else version}</version></project>').encode()
+        response = io.BytesIO(content)
+        response.status = 200
+        return response
+
+    def consumer(self, name="application", dependency="framework"):
+        bare = self.root / f"{name}.git"
+        checkout = self.root / name
+        self.shell(["git", "init", "--bare", str(bare)])
+        self.shell(["git", "clone", str(self.bare), str(checkout)])
+        self.shell(["git", "remote", "set-url", "origin", str(bare)], checkout)
+        for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
+                           ("user.signingkey", self.fingerprint), ("commit.gpgsign", "true"), ("gpg.format", "openpgp")):
+            self.shell(["git", "config", key, value], checkout)
+        self.shell(["git", "push", "origin", "HEAD:master"], checkout)
+        pin = checkout / "version.txt"
+        pin.write_text("old")
+        self.shell(["git", "add", "version.txt"], checkout)
+        self.shell(["git", "commit", "-S", "-m", "pin fixture"], checkout)
+        node = {**self.node, "id": name, "kind": "consumer", "path": str(checkout),
+                "origin": str(bare), "depends_on": [dependency], "adapter": [sys.executable], "artifacts": [],
+                "inputs": ["version.txt"], "pin_bindings": {dependency: ["api"]},
+                "version_template": "0.1.0-{head}-SNAPSHOT"}
+        return node
+
+    def fixture_adapter(self, controller):
+        def adapter(node, operation, **extra):
+            pin = Path(node["path"]) / "version.txt"
+            if operation == "repin":
+                pin.write_text(extra["pins"]["api"])
+            if operation in ("describe", "repin"):
+                return {"schema_version": 1, "pins": {"api": pin.read_text()}, "pin_paths": ["version.txt"]}
+            if operation == "gate":
+                return {"schema_version": 1, "success": True, "head": controller.state["repositories"][node["id"]]["head"],
+                        "mode": "central", "evidence": {"platforms": ["jvm"]}}
+            if operation == "publish-local":
+                receipt = self.root / f"{node['id']}-receipt.json"
+                if receipt.exists():
+                    return json.loads(receipt.read_text())
+                saved = controller.state["repositories"][node["id"]]
+                publication = {"schema_version": 1, "success": True, "head": saved["head"], "version": saved["version"],
+                               "artifacts": [{"group": "example", "artifact": "fixture", "version": saved["version"]}]}
+                receipt.write_text(json.dumps(publication))
+                return publication
+            raise AssertionError(operation)
+        return adapter
+
+    def test_stop_boundary_runs_gate_without_push_and_cannot_expand(self):
+        controller = self.controller("framework:gate")
+        controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertTrue(controller.passed(self.node, "gate"))
+        with self.assertRaisesRegex(landing.Refused, "expand"):
+            controller.resume("framework:push")
+
+    def test_full_signed_engine_flow_and_snapshot(self):
+        controller = self.controller()
+        with patch.object(landing.urllib.request, "urlopen", return_value=self.pom(controller)) as http:
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
+        self.assertTrue(controller.passed(self.node, "snapshot"))
+        self.assertTrue(http.call_args.args[0].endswith(f"framework_3-{self.head}-SNAPSHOT.pom"))
+        self.assertNotIn("maven-metadata", http.call_args.args[0])
+
+    def test_crash_after_push_reconciles_remote_postcondition(self):
+        controller = self.controller("framework:push")
+        real_push = controller.push
+        def interrupted(node):
+            real_push(node)
+            raise KeyboardInterrupt()
+        with patch.object(controller, "push", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            controller.resume()
+        resumed = Remote(self.directory)
+        self.assertEqual(resumed.state["steps"]["framework:push"]["status"], "running")
+        resumed.resume()
+        self.assertTrue(resumed.state["steps"]["framework:push"]["evidence"]["reconciled"])
+
+    def test_moved_head_invalidates_previously_passed_gate(self):
+        controller = self.controller("framework:gate")
+        controller.resume()
+        self.commit("later", "later")
+        with self.assertRaisesRegex(landing.Refused, "head/tree moved"):
+            controller.resume()
+        self.assertEqual(controller.state["steps"]["framework:gate"]["status"], "invalidated")
+
+    def test_moved_base_invalidates_gate_and_preserves_feature(self):
+        controller = self.controller("framework:push")
+        controller.resume("framework:gate")
+        # Advance remote to the captured head without invoking the controller's push.
+        self.shell(["git", "push", "origin", "HEAD:master"], self.repo)
+        with self.assertRaisesRegex(landing.Refused, "base moved"):
+            controller.resume()
+        self.assertEqual(self.oid(), self.head)
+        self.assertTrue(self.repo.exists())
+        self.assertEqual(controller.state["steps"]["framework:gate"]["status"], "invalidated")
+
+    def test_wrong_head_ci_waits_without_advancing_to_publish(self):
+        controller = self.controller()
+        controller.workflow_head = self.base
+        with self.assertRaises(landing.Waiting):
+            controller.resume(once=True)
+        self.assertNotIn("framework:publish", controller.state["steps"])
+
+    def test_failed_ci_blocks_dependent_without_running_adapter(self):
+        consumer = self.consumer()
+        controller = self.controller("application:land", [self.node, consumer])
+        controller.checks_conclusion = "failure"
+        with patch.object(controller, "adapter", side_effect=self.fixture_adapter(controller)), self.assertRaisesRegex(landing.Refused, "required check.*failure"):
+            controller.resume()
+        self.assertFalse(controller.passed(consumer, "gate"))
+        self.assertNotIn("application:push", controller.state["steps"])
+
+    def test_wrong_pom_coordinates_refuse(self):
+        controller = self.controller()
+        with patch.object(landing.urllib.request, "urlopen", return_value=self.pom(controller, wrong=True)):
+            with self.assertRaisesRegex(landing.Refused, "POM coordinates"):
+                controller.resume()
+
+    def test_literal_404_resolves_only_exact_timestamped_snapshot_metadata(self):
+        controller = self.controller()
+        version = self.head + "-SNAPSHOT"
+        resolved = self.head + "-20261210.123456-1"
+        selected = {"version": version}
+        def metadata():
+            return (f"<metadata><groupId>example</groupId><artifactId>framework_3</artifactId>"
+                    f"<version>{selected['version']}</version><versioning><snapshotVersions>"
+                    f"<snapshotVersion><extension>pom</extension><value>{resolved}</value><updated>20261210123456</updated></snapshotVersion>"
+                    f"<snapshotVersion><extension>jar</extension><value>{resolved}</value><updated>20261210123456</updated></snapshotVersion>"
+                    "</snapshotVersions></versioning></metadata>").encode()
+        def response(request, timeout):
+            url = request.full_url if isinstance(request, landing.urllib.request.Request) else request
+            if url.endswith(f"framework_3-{version}.pom"):
+                raise landing.urllib.error.HTTPError(url, 404, "literal snapshot absent", None, None)
+            if url.endswith("maven-metadata.xml"):
+                value = io.BytesIO(metadata())
+            elif url.endswith(resolved + ".pom"):
+                return self.pom(controller)
+            elif url.endswith(resolved + ".jar"):
+                self.assertEqual(request.get_method(), "HEAD")
+                value = io.BytesIO(b"")
+            else:
+                raise AssertionError(url)
+            value.status = 200
+            return value
+        with patch.object(landing.urllib.request, "urlopen", side_effect=response):
+            controller.resume()
+            proof = controller.state["steps"]["framework:snapshot"]["evidence"][0]
+            self.assertEqual(proof["snapshot_value"], resolved)
+            self.assertTrue(proof["metadata_url"].endswith("maven-metadata.xml"))
+            self.assertEqual(proof["metadata_sha256"], landing.hashlib.sha256(metadata()).hexdigest())
+            selected["version"] = "wrong-head-SNAPSHOT"
+            with self.assertRaisesRegex(landing.Refused, "metadata coordinates/version"):
+                controller.snapshot(self.node)
+
+    def test_unsigned_chain_cannot_push(self):
+        self.commit("unsigned", "unsigned", signed=False)
+        controller = self.controller("framework:push")
+        with self.assertRaises(landing.Refused):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_signed_consumer_landing_keeps_tested_head_unchanged(self):
+        self.node.update(kind="consumer", adapter=[sys.executable], artifacts=[], version_template="0.1.0-{head}-SNAPSHOT")
+        controller = self.controller("framework:land")
+        controller.created = 1
+        evidence = {"schema_version": 1, "success": True, "head": self.head, "mode": "central", "evidence": {"platforms": ["jvm"]}}
+        with patch.object(controller, "adapter", return_value=evidence):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
+        self.assertEqual(self.oid(), self.head)
+        self.assertEqual(self.shell(["git", "rev-list", "--count", f"{self.base}..{self.head}"], self.repo), "1")
+
+    def test_moved_pr_head_cannot_land(self):
+        self.node.update(kind="consumer", adapter=[sys.executable], artifacts=[], version_template="0.1.0-{head}-SNAPSHOT")
+        controller = self.controller("framework:land")
+        controller.created = 1
+        evidence = {"schema_version": 1, "success": True, "head": self.head, "mode": "central", "evidence": {"platforms": ["jvm"]}}
+        with patch.object(controller, "adapter", return_value=evidence):
+            controller.resume("framework:ci")
+        controller.pr_head = self.base
+        with self.assertRaisesRegex(landing.Refused, "PR head"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_interrupted_pr_creation_reuses_existing_pr(self):
+        self.node.update(kind="consumer", adapter=[sys.executable], artifacts=[], version_template="0.1.0-{head}-SNAPSHOT")
+        controller = self.controller("framework:pr")
+        original_command = landing.command
+        def create(argv, cwd, request=None):
+            if argv[:3] == ["gh", "pr", "create"]:
+                controller.created = 1
+                raise KeyboardInterrupt()
+            return original_command(argv, cwd, request)
+        evidence = {"schema_version": 1, "success": True, "head": self.head, "mode": "central", "evidence": {"platforms": ["jvm"]}}
+        with patch.object(controller, "adapter", return_value=evidence), patch.object(landing, "command", side_effect=create):
+            with self.assertRaises(KeyboardInterrupt):
+                controller.resume()
+        with patch.object(controller, "adapter", return_value=evidence):
+            controller.resume()
+        self.assertTrue(controller.passed(self.node, "pr"))
+        self.assertEqual(controller.created, 1)
+
+    def test_missing_batch_proof_is_a_configuration_error(self):
+        del self.node["batch_proof"]
+        with self.assertRaisesRegex(landing.Refused, "real batch_proof"):
+            self.controller()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_planning_defers_build_loaded_consumer_version(self):
+        consumer = self.consumer()
+        consumer["version_argv"] = [sys.executable, "-B", "-c", "raise RuntimeError('must not load old builder API during plan')"]
+        controller = self.controller("application:land", [self.node, consumer])
+        self.assertIsNone(controller.state["repositories"]["application"]["version"])
+        controller.resume("framework:gate")
+        self.assertIsNone(controller.state["repositories"]["application"]["version"])
+        self.assertNotIn("application:version", controller.state["steps"])
+
+    def test_incomplete_batch_proof_never_pushes(self):
+        self.node["batch_proof"] = [sys.executable, "-c", "print('{\"schema_version\":1,\"success\":true,\"repositories\":{}}')"]
+        controller = self.controller()
+        with self.assertRaisesRegex(landing.Refused, "every captured repository"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_same_name_success_status_cannot_hide_failed_check(self):
+        controller = self.controller()
+        controller.checks_conclusion = "failure"
+        original_api = controller.api
+        def colliding(node, path):
+            if "/status?" in path:
+                return [{"statuses": [{"id": 99, "context": "Test", "state": "success"}]}]
+            return original_api(node, path)
+        with patch.object(controller, "api", side_effect=colliding), self.assertRaisesRegex(landing.Refused, "required check.*failure"):
+            controller.resume()
+        self.assertFalse(controller.passed(self.node, "ci"))
+
+    def test_changed_input_after_wait_blocks_further_actions(self):
+        extra = self.root / "adapter-input"
+        extra.write_text("first")
+        self.node["inputs"] = [str(extra)]
+        controller = self.controller()
+        controller.workflow_head = self.base
+        with self.assertRaises(landing.Waiting):
+            controller.resume(once=True)
+        extra.write_text("changed")
+        with self.assertRaisesRegex(landing.Refused, "inputs.*changed"):
+            controller.resume(once=True)
+        self.assertNotIn("framework:publish", controller.state["steps"])
+
+    def test_run_lock_prevents_concurrent_resume(self):
+        controller = self.controller()
+        with controller.lock(), self.assertRaisesRegex(landing.Refused, "active controller"):
+            Remote(self.directory).resume()
+
+    def test_adapter_subprocess_inherits_run_lock(self):
+        controller = self.controller()
+        with controller.lock():
+            fd = landing.RUN_LOCK_FD.get()
+            program = f"import os; print(os.fstat({fd}).st_ino)"
+            observed = landing.command([sys.executable, "-B", "-c", program], self.repo)
+            self.assertEqual(int(observed), os.fstat(fd).st_ino)
+
+    def test_merge_commit_cannot_be_landed(self):
+        self.shell(["git", "checkout", "-b", "side", self.base], self.repo)
+        self.commit("side", "side")
+        self.shell(["git", "checkout", "master"], self.repo)
+        self.shell(["git", "merge", "--no-ff", "-S", "side", "-m", "merge fixture"], self.repo)
+        controller = self.controller("framework:push")
+        with self.assertRaisesRegex(landing.Refused, "merge commits"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_signed_repin_crash_recovers_and_refreshes_declared_inputs(self):
+        consumer = self.consumer()
+        pin = Path(consumer["path"]) / "version.txt"
+        controller = self.controller("application:repin", [self.node, consumer])
+        def adapter(node, operation, **extra):
+            if operation == "repin":
+                pin.write_text(extra["pins"]["api"])
+            return {"schema_version": 1, "pins": {"api": pin.read_text()}, "pin_paths": ["version.txt"]}
+        with patch.object(controller, "adapter", side_effect=adapter), patch.object(controller, "capture", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                controller.resume()
+        resumed = Remote(self.directory)
+        with patch.object(resumed, "adapter", side_effect=adapter):
+            resumed.resume()
+        self.assertTrue(resumed.passed(consumer, "repin"))
+        self.assertEqual(resumed.state["repositories"]["application"]["inputs"], landing.inputs(consumer))
+        self.assertEqual(pin.read_text(), self.head + "-SNAPSHOT")
+
+    def test_multi_repository_chain_resumes_after_engine_push(self):
+        consumer = self.consumer()
+        controller = self.controller("application:land", [self.node, consumer])
+        controller.created = 1
+        original_push = controller.push
+        def interrupted(node):
+            result = original_push(node)
+            if node["kind"] == "engine":
+                raise KeyboardInterrupt()
+            return result
+        with patch.object(controller, "adapter", side_effect=self.fixture_adapter(controller)), patch.object(controller, "push", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                controller.resume()
+        before = controller.state["repositories"]["application"]["head"]
+        self.assertNotEqual(before, self.head)
+        self.assertEqual(landing.remote_oid(consumer, "master"), self.base)
+        resumed = Remote(self.directory)
+        resumed.created = 1
+        with patch.object(resumed, "adapter", side_effect=self.fixture_adapter(resumed)), patch.object(landing.urllib.request, "urlopen", return_value=self.pom(resumed)):
+            resumed.resume()
+        self.assertEqual(landing.remote_oid(consumer, "master"), before)
+        self.assertEqual(resumed.state["repositories"]["application"]["head"], before)
+        events = [json.loads(row) for row in (self.directory / "events.jsonl").read_text().splitlines()]
+        passed = [event["step"] for event in events if event["status"] == "passed"]
+        self.assertLess(passed.index("application:repin"), passed.index("framework:batch-proof"))
+        self.assertLess(passed.index("framework:batch-proof"), passed.index("framework:push"))
+        self.assertLess(passed.index("framework:snapshot"), passed.index("application:gate"))
+
+    def test_upstream_publication_bootstraps_version_probe_and_recovers_lost_checkpoint(self):
+        provider = self.consumer("base")
+        provider["artifacts"] = list(self.node["artifacts"])
+        downstream = self.consumer("downstream", "base")
+        receipt = self.root / "base-receipt.json"
+        downstream["version_argv"] = [sys.executable, "-c",
+            "import json,sys,pathlib; q=json.load(sys.stdin); pin=(pathlib.Path(q['checkout'])/'version.txt').read_text(); "
+            f"assert pin=='old' or pathlib.Path({str(receipt)!r}).exists(), 'provider publication missing'; "
+            "print(json.dumps({'head':q['head'],'version':'0.2.0-'+q['head']+'-SNAPSHOT'}))"]
+        controller = self.controller("downstream:repin", [self.node, provider, downstream])
+        publish = controller.local_publish
+        def interrupted(node):
+            publish(node)
+            raise KeyboardInterrupt()
+        with patch.object(controller, "adapter", side_effect=self.fixture_adapter(controller)), patch.object(controller, "local_publish", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                controller.resume()
+        original_receipt = receipt.read_bytes()
+        resumed = Remote(self.directory)
+        with patch.object(resumed, "adapter", side_effect=self.fixture_adapter(resumed)):
+            resumed.resume()
+        self.assertEqual(receipt.read_bytes(), original_receipt)
+        self.assertTrue(resumed.passed(provider, "local-publish"))
+        self.assertTrue(resumed.passed(downstream, "repin"))
+        self.assertEqual((Path(downstream["path"]) / "version.txt").read_text(), resumed.state["repositories"]["base"]["version"])
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_transport_failure_can_resume_without_discarding_push_proof(self):
+        controller = self.controller()
+        ci = controller.ci
+        def disconnected(node):
+            with patch.object(landing, "remote_oid", side_effect=landing.Refused("temporary transport failure")):
+                return ci(node)
+        with patch.object(controller, "ci", side_effect=disconnected), self.assertRaisesRegex(landing.Refused, "transport"):
+            controller.resume()
+        self.assertTrue(controller.passed(self.node, "push"))
+        resumed = Remote(self.directory)
+        with patch.object(landing.urllib.request, "urlopen", return_value=self.pom(resumed)):
+            resumed.resume()
+        self.assertTrue(resumed.passed(self.node, "snapshot"))
+
+    def test_real_batch_helper_three_repositories_with_two_interruption_boundaries(self):
+        provider = self.consumer("base")
+        downstream = self.consumer("downstream", "base")
+        fixture = str(Path(__file__).parent / "fixtures" / "landing_adapter.py")
+        helper = str(Path(__file__).parents[1] / "landing-batch.py")
+        ivy = self.root / "private-ivy"
+        calls = self.root / "adapter-calls.jsonl"
+        self.node["snapshot_repository"] = "https://example.invalid/snapshots"
+        self.node["batch_proof"] = [sys.executable, "-B", helper]
+        for node, module in ((self.node, "framework_3"), (provider, "base_3"), (downstream, "downstream_3")):
+            node["adapter"] = [sys.executable, "-B", fixture]
+            node["ivy_home"] = str(ivy)
+            node["adapter_options"] = {"role": node["kind"], "module": module, "calls": str(calls)}
+            if node["kind"] == "consumer":
+                node["version_argv"] = [sys.executable, "-B", fixture, "version"]
+        provider["artifacts"] = [{"repository": "https://example.invalid/snapshots", "group": "example", "artifact": "base_3"}]
+        controller = self.controller("downstream:land", [self.node, provider, downstream])
+        controller.created = 1
+        publish = controller.local_publish
+        def publication_checkpoint_lost(node):
+            publish(node)
+            raise KeyboardInterrupt()
+        with patch.object(controller, "local_publish", side_effect=publication_checkpoint_lost), self.assertRaises(KeyboardInterrupt):
+            controller.resume()
+        receipt_path = self.directory / "base" / "fixture-publication.json"
+        receipt = receipt_path.read_bytes()
+        second = Remote(self.directory)
+        second.created = 1
+        push = second.push
+        def engine_push_checkpoint_lost(node):
+            result = push(node)
+            if node["kind"] == "engine":
+                raise KeyboardInterrupt()
+            return result
+        with patch.object(second, "push", side_effect=engine_push_checkpoint_lost), self.assertRaises(KeyboardInterrupt):
+            second.resume()
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+        batch_result = self.directory / "framework" / "batch-proof" / "result.json"
+        self.assertTrue(batch_result.is_file(), "the actual helper subprocess must create its evidence")
+        proven = json.loads(batch_result.read_text())
+        self.assertEqual(set(proven["repositories"]), {"framework", "base", "downstream"})
+        third = Remote(self.directory)
+        third.created = 1
+        def pom_response(url, timeout):
+            parts = urllib.parse.urlsplit(url).path.split("/")
+            module, version = parts[-3:-1]
+            response = io.BytesIO((ivy / "local" / "example" / module / version / "poms" / f"{module}.pom").read_bytes())
+            response.status = 200
+            return response
+        with patch.object(landing.urllib.request, "urlopen", side_effect=pom_response):
+            third.resume()
+        for node in (self.node, provider, downstream):
+            self.assertEqual(landing.remote_oid(node, "master"), third.state["repositories"][node["id"]]["head"])
+        operations = [json.loads(row) for row in calls.read_text().splitlines()]
+        for module in ("base_3", "downstream_3"):
+            self.assertEqual(sum(r["operation"] == "gate" and r["mode"] == "local" and r["module"] == module for r in operations), 1)
+            self.assertEqual(sum(r["operation"] == "gate" and r["mode"] == "central" and r["module"] == module for r in operations), 1)
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()
