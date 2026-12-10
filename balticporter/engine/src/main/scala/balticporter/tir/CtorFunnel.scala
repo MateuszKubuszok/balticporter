@@ -48,7 +48,9 @@ object CtorFunnel:
     /** Per-java-ctor delegation to the synthesised primary. Keyed by java ctor symbol; the terms reference that ctor's own param symbols. A child's `resolvedThroughParent` resolves through this when
       * the parent has 2+ java roots. Empty for non-synthesised plans.
       */
-    rootArgs: Map[SymId, List[Term]] = Map.empty
+    rootArgs: Map[SymId, List[Term]] = Map.empty,
+    /** The Java parent constructor a synthesised primary calls. Its parameter symbols retain the emitted vararg contract; synthetic slots themselves are ordinary values. */
+    superTarget: Option[SymId] = scala.None
   ):
     /** the primary's VALUE parameters — java's own, never the context clause [[givens]] holds. */
     def primaryParams: List[Tree.ValDef] =
@@ -1449,7 +1451,9 @@ object CtorFunnel:
             if dhSuperExprs.contains(i) then Tree.Literal(Constant.NullC, sup.lift(i).map(_._2).getOrElse(TypeRepr.NoType), cd.origin): Term
             else ea
           }
-        r.symbol -> (sv ++ dhVals ++ pbVals ++ values.getOrElse(r.symbol, Nil))
+        // A synthetic slot is an ordinary value, even when the Java call supplied a repeated
+        // tail or spread array. Only the eventual call to the parent retains that call syntax.
+        r.symbol -> (sv ++ dhVals ++ pbVals ++ values.getOrElse(r.symbol, Nil)).map(argValue)
       }.toMap
       // per-java-ctor delegation for child resolution. Roots are directly from delegations;
       // non-roots follow their this(...) chain and compose substitutions.
@@ -1490,7 +1494,8 @@ object CtorFunnel:
             // `this(...)`; roots that DISAGREE (a context threaded onto some constructors only) keep their
             // own clauses and the primary takes none, so a delegating nilary constructor still has a home
             givens = if rootGivens.map(_.map(_.map(_.tpt.tpe))).distinct.sizeIs == 1 then rootGivens.headOption.getOrElse(Nil) else Nil,
-            rootArgs = ra
+            rootArgs = ra,
+            superTarget = Option.when(target != SymId.None)(target)
           )
         )
       // is any real constructor applicable to the delegation args?

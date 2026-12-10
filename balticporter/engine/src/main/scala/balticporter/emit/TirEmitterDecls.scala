@@ -362,7 +362,15 @@ private[emit] trait TirEmitterDecls:
     val parents = cd.parents.map(parent).filter(_.nonEmpty) match
       case Nil                                            => Nil
       case h :: t if superArgs.nonEmpty && !parentIsTrait =>
-        val as = superArgs.zipWithIndex.map((a, n) => superArg(superTpe.getOrElse(TypeRepr.NoType), a, n, i))
+        // Synthetic slots store arrays as values; the selected parent's declaration decides
+        // whether its argument is repeated. The same predicate preserves array-erasure overloads.
+        val targetParams = plan.superTarget.flatMap(program.definitionOf).collect { case d: Tree.DefDef => CtorFunnel.valueParams(program, d) }.getOrElse(Nil)
+        val as           = superArgs.zipWithIndex.map { (a, n) =>
+          val forwarded =
+            if targetParams.lift(n).exists(p => varargElem(p, p.tpt.tpe).nonEmpty) then Tree.Spread(a, a.tpe, a.origin)
+            else a
+          superArg(superTpe.getOrElse(TypeRepr.NoType), forwarded, n, i)
+        }
         s"$h(${as.mkString(", ")})" :: t
       case all => all
     val ext = if parents.isEmpty then "" else " extends " + parents.mkString(" with ")

@@ -152,6 +152,13 @@ Detail for `CLAUDE.md` §4.55, §4.56, §4.57, §4.575, §4.58, §4.59 and §4.6
   `(model, ids…)` both reach `ModelInstance(model, transform, ids…)`, but the parent's other roots
   sent it to the replay, which a private base member refused, and both `super(args)` were dropped
   (the ids were ignored, 4 hand tests). Kind (a). gltf super(args) dropped 2 -> 0.
+- A SYNTHESISED primary's slots are VALUES, never call-site `Spread`/`Repeated` syntax.
+  Pack/unwrap that syntax with `CtorFunnel.argValue`; retain the selected Java super-constructor
+  symbol so only its actually repeated parameter is spread on the outgoing call. Ask the same
+  `varargElem` predicate as the declaration: an erasure-clashing overload keeps its array.
+  Otherwise a common-root repair removes omissions but emits an array-to-repeated mismatch and
+  spreads values into ordinary synthetic slots. Generic compiled/runtime coverage includes null,
+  empty, single-null, aliasing, repeated literal tails and array-form overloads. Kind (a).
 - **An UNOWNED symbol under the port's own prefix is renamed only where the FRONTEND RESOLVED no
   declaration for its TYPE, or the PORT SUPPLIES the name.** The phase moved every symbol under a
   prefix covering an owned symbol, for the replacements a port ships (8 errors without it) — and
