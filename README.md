@@ -115,8 +115,21 @@ enable it for everyone in the consumer's `.claude/settings.json`:
 
 ## Building
 
-sbt 2, JDK 22. `sbt --client test` runs every module's suite; nothing outside this repository is
-needed.
+sbt 2, JDK 22. With SDKMAN and the Java version pinned in `.sdkmanrc` installed, run every module's
+full suite with:
+
+```bash
+scripts/sbt-sdkman.sh . testFull
+```
+
+The wrapper reads the checkout's explicit Java pin and accepts one quoted sbt command string,
+such as `'compile; testFull'`. Build options belong in `.jvmopts`. Existing sbt servers retain the
+JDK used at startup: stop a server you own with `scripts/sbt-sdkman.sh . shutdown` before changing
+that checkout's Java pin.
+
+For isolated local publications, add `--ivy-home /absolute/private-ivy` before the checkout
+argument. The Ivy directory must contain no whitespace, quotes or backslashes because sbt's thin
+client reparses JVM options. Stop an owned server before changing its Ivy home.
 
 ## Licence
 

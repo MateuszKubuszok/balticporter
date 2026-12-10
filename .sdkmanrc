@@ -1,0 +1,2 @@
+# The engine and its Java frontend build against JDK 22.
+java=22.0.2-graalce
