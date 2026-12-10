@@ -39,11 +39,14 @@ tests or publication fail. A shutdown failure prevents a successful result.
 
 `gate` verifies a clean exact committed HEAD and its OpenPGP signature, then runs
 the aggregate `testFull`. Session settings select the exact full HEAD plus
-`-SNAPSHOT`, limit forked test groups to one, and cap test fork heaps at 2 GiB.
+`-SNAPSHOT` at build scope and for every project's `version`: the plugin's project-level
+GitVersioning settings otherwise shadow a `ThisBuild / version` override. They also
+limit forked test groups to one and cap test fork heaps at 2 GiB.
 The heap option appends at `ThisBuild / Test / javaOptions`, preserving project-specific
 test JVM properties such as the corpus fixture's `balticporter.root`.
 The server heap remains the preconfigured `.jvmopts` value. Local mode then runs
-aggregate `publishLocal`; central mode does not publish locally. Both modes
+explicit aggregate task `root/publishLocal`; central mode does not publish locally. This
+names the actual root project and bypasses any same-name command alias. Both modes
 recheck the committed source after building. Gate platform evidence is `jvm` for
 the engine; consumer platform coverage belongs to the separate batch proof.
 `publish-local` performs publication

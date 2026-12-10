@@ -182,6 +182,7 @@ class Engine:
     def settings(self):
         # Build-scoped heap defaults preserve project-specific test JVM properties.
         return (f'set ThisBuild / version := "{self.version}"; '
+                f'set every version := "{self.version}"; '
                 'set Global / concurrentRestrictions += Tags.limit(Tags.ForkedTestGroup, 1); '
                 'set ThisBuild / Test / javaOptions += "-Xmx2g"; ')
 
@@ -207,7 +208,7 @@ class Engine:
             raise Refused("target snapshot appeared after preparation; private Ivy must be used exclusively")
         before = self.metadata_inventory(ivy)
         jars_before = self.metadata_inventory(ivy, "*/*/*/jars/*.jar")
-        self.sbt(launcher, "publishLocal", "publish-local")
+        self.sbt(launcher, "root/publishLocal", "publish-local")
         after = self.metadata_inventory(ivy)
         changed = {path for path, state in after.items() if before.get(path) != state}
         expected = set(self.publication_paths(ivy))
@@ -256,7 +257,7 @@ class Engine:
         if operation == "describe":
             return {"schema_version": 1, "pins": {}, "pin_paths": [],
                     "required_checks": ["testFull"],
-                    "artifact_discovery": "successful aggregate publishLocal POMs and primary jars in fresh private Ivy",
+                    "artifact_discovery": "successful root/publishLocal aggregate POMs and primary jars in fresh private Ivy",
                     "signed_chain": "controller verifies every allowed signer; adapter also verifies the OpenPGP head",
                     "consumer_batch": "required separate controller-owned batch_proof before engine push",
                     "supports": ["describe", "gate", "publish-local"]}

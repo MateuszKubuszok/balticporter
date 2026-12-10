@@ -109,6 +109,8 @@ class EngineTest(unittest.TestCase):
             self.assertEqual(artifact["pom_sha256"], ADAPTER.fingerprint(Path(artifact["pom"])))
         tasks = [args[-1] for label, args in engine.calls if label in ("test-full", "publish-local")]
         self.assertTrue(all(f'set ThisBuild / version := "{VERSION}"' in t for t in tasks))
+        self.assertTrue(all(f'set every version := "{VERSION}"' in t for t in tasks))
+        self.assertTrue(any(t.endswith("root/publishLocal") for t in tasks))
         self.assertTrue(all('Tags.limit(Tags.ForkedTestGroup, 1)' in t for t in tasks))
         self.assertTrue(all('set ThisBuild / Test / javaOptions += "-Xmx2g"' in t for t in tasks))
         for label, args in engine.calls:
