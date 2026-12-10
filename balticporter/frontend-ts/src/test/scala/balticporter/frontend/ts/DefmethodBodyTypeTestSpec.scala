@@ -46,6 +46,10 @@ class DefmethodBodyTypeTestSpec extends munit.FunSuite:
     val r = translate(bin("EqualsEqualsEqualsToken", typeOf(ident("x")), str("number")), Map("x" -> "Option[Double]"))
     assert(r.refusalReasons.contains("typeof-optional"), r.refusalReasons.toString)
 
+  test("a constructor parameter named like a wrapper is not the global wrapper class"):
+    val r = translate(bin("InstanceOfKeyword", ident("x"), ident("String")), Map("x" -> "Any", "String" -> "Any"))
+    assert(r.refusalReasons.contains("instanceof-unknown-class"), r.scalaBody)
+
   test(
     "instanceof a JS built-in is refused, a wrapper class holds for no primitive, and a class the reference declares is tested"
   ):

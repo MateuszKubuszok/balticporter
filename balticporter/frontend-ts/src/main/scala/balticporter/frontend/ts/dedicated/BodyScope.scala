@@ -162,18 +162,30 @@ abstract private[dedicated] class BodyScope(
     * store or step, none inside a nested function (it may run later) and none in a loop that holds any of those (a later turn runs after them).
     */
   protected def withPresentPath[A](path: String, scope: List[RastNode])(render: => A): A =
-    val found               = mutable.ArrayBuffer.empty[RastNode]
-    var stopped             = false
+    val found   = mutable.ArrayBuffer.empty[RastNode]
+    var stopped = false
+    def getter(n: RastNode): Boolean =
+      if n.kind != "PropertyAccessExpression" || n.children.size != 2 then false
+      else
+        val recv  = n.children.head
+        val owner = if recv.kind == "ThisKeyword" then Some(nodeScalaType).filter(_.nonEmpty) else if flattenedMember(n).isDefined then enclosingClass else exprType(recv).map(baseName)
+        (for cls <- owner; raw <- n.children.last.text yield
+          val candidates =
+            flattenedMember(n).flatten.toList ++ memberIndex.ancestry(cls).flatMap(c => memberRenames.get(s"$c.$raw")) ++ List(memberRenames.getOrElse(raw, snakeToCamel(raw)), snakeToCamel(raw), raw)
+          candidates.find(memberIndex.hasMember(cls, _)).exists(m => memberIndex.memberType(cls, m).isDefined && memberIndex.methodResult(cls, m).isDefined)
+        ).getOrElse(false)
     def effect(n: RastNode) =
       n.kind == "CallExpression" || n.kind == "NewExpression" || n.kind == "DeleteExpression" || n.kind == "AwaitExpression" || n.kind == "YieldExpression" ||
         n.kind == "TaggedTemplateExpression" || (n.kind == "BinaryExpression" && n.operator.exists(assignmentOperators)) ||
-        ((n.kind == "PrefixUnaryExpression" || n.kind == "PostfixUnaryExpression") && n.operator.exists(o => o == "PlusPlusToken" || o == "MinusMinusToken"))
+        ((n.kind == "PrefixUnaryExpression" || n.kind == "PostfixUnaryExpression") && n.operator.exists(o => o == "PlusPlusToken" || o == "MinusMinusToken")) || getter(n)
     def holdsEffect(n: RastNode): Boolean = effect(n) || n.children.exists(holdsEffect)
     def visit(n: RastNode):       Unit    =
       if !stopped then
         if functionLikeKinds(n.kind) then ()
         else if loopKinds(n.kind) && holdsEffect(n) then stopped = true
-        else if n.kind == "PropertyAccessExpression" && memberPath(n).contains(path) && !isWriteTarget(n) then found += n
+        else if n.kind == "PropertyAccessExpression" && memberPath(n).contains(path) && !isWriteTarget(n) then
+          n.children.foreach(visit)
+          if !stopped then if getter(n) then stopped = true else found += n
         else
           n.children.foreach(visit)
           if effect(n) then stopped = true
@@ -581,6 +593,11 @@ abstract private[dedicated] class BodyScope(
     val sc = snakeToCamel(n)
     localTypes.contains(sc) || localTypes.contains(n) || localNames.contains(sc) || localNames.contains(n)
 
+  protected def isBoundIdentifier(n: String): Boolean = declaredInBody(n) || entry.params.contains(n) || isLocal(n) || entry.outerScope.contains(n)
+
+  protected def isUndefinedLiteral(n: RastNode): Boolean =
+    n.kind == "UndefinedKeyword" || n.kind == "Identifier" && n.text.contains("undefined") && !isBoundIdentifier("undefined")
+
   // the nodes an assignment, a compound assignment or an increment writes, by identity: a written element is an update, never a guarded read
   private lazy val writeTargets: java.util.Set[RastNode] =
     val out = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[RastNode, java.lang.Boolean]())
@@ -943,10 +960,10 @@ abstract private[dedicated] class BodyScope(
 
   /** For `if (!p) { …; p = v }` or `if (p == null) …` with no else, where `v` is a present value: the optional `p`, present after the `if` whichever way it went. */
   private def filledWhenAbsent(stmt: RastNode): Option[RastNode] =
-    def nullish(n: RastNode) = n.kind == "NullKeyword" || n.kind == "UndefinedKeyword" || (n.kind == "Identifier" && n.text.contains("undefined"))
+    def nullish(n: RastNode) = n.kind == "NullKeyword" || isUndefinedLiteral(n)
     val tested               = unparenthesized(stmt.children.head) match
-      case c if c.kind == "PrefixUnaryExpression" && c.operator.contains("ExclamationToken")                                                               => c.children.headOption.map(unparenthesized)
-      case c if c.kind == "BinaryExpression" && c.children.size == 2 && c.operator.exists(o => o == "EqualsEqualsToken" || o == "EqualsEqualsEqualsToken") =>
+      case c if c.kind == "PrefixUnaryExpression" && c.operator.contains("ExclamationToken")                     => c.children.headOption.map(unparenthesized)
+      case c if c.kind == "BinaryExpression" && c.children.size == 2 && c.operator.contains("EqualsEqualsToken") =>
         if nullish(c.children(1)) then Some(unparenthesized(c.children.head)) else if nullish(c.children.head) then Some(unparenthesized(c.children(1))) else None
       case _ => None
     val last = stmt.children(1) match
@@ -957,7 +974,7 @@ abstract private[dedicated] class BodyScope(
       path <- memberPath(p) if exprType(p).exists(isOptionLike)
       s <- last if s.kind == "ExpressionStatement"
       a <- s.children.headOption if a.kind == "BinaryExpression" && a.operator.contains("EqualsToken") && a.children.size == 2
-      if memberPath(a.children.head).contains(path) && exprType(a.children(1)).exists(t => !isOptionLike(t) && t != "Null")
+      if memberPath(a.children.head).contains(path) && exprType(a.children(1)).exists(t => !isOptionLike(t) && !Set("Null", "Unit", "Any", "AnyRef", "Object", "Matchable")(t))
     yield p
 
   /** The arguments a JS call leaves out, as Scala must still pass them: a parameter with a default is skipped, an optional one is passed absent by name (JS passes `undefined`), and any other missing

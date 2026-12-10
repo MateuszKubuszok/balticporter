@@ -515,7 +515,9 @@ class DefmethodBodyTypedSpec extends munit.FunSuite:
 
   private def regex(text: String): RastNode = RastNode("RegularExpressionLiteral", 0, (0, 0), value = Some(RastValue.Str(text)))
 
-  test("a class-body field's declared type is read, and `== null` on an optional field asks isEmpty"):
+  test(
+    "a class-body optional field supports loose nullish comparisons and refuses strict comparisons that lose null versus undefined"
+  ):
     val src =
       """package p
         |final class Parser(x: Int) {
@@ -523,16 +525,23 @@ class DefmethodBodyTypedSpec extends munit.FunSuite:
         |}
         |""".stripMargin
     val (ci, mi, cs, _) = ReferenceSignatures.buildIndices(List("Parser" -> src))
-    val r               = translate(
-      block(ret(bin("EqualsEqualsEqualsToken", prop(thisKw, "next"), RastNode("NullKeyword", 0, (0, 0))))),
-      className = "Parser",
-      calleeIndex = ci,
-      memberIndex = mi,
-      ctorSchema = cs,
-      returnType = Some("Boolean")
-    )
-    accepts(r)
-    assertNoDiff(r.scalaBody.trim, "this.next.isEmpty")
+    for literal <- List(RastNode("NullKeyword", 0, (0, 0)), ident("undefined")); swapped <- List(false, true) do
+      def comparison(op: String) =
+        val field      = prop(thisKw, "next")
+        val (lhs, rhs) = if swapped then (literal, field) else (field, literal)
+        translate(
+          block(ret(bin(op, lhs, rhs))),
+          className = "Parser",
+          calleeIndex = ci,
+          memberIndex = mi,
+          ctorSchema = cs,
+          returnType = Some("Boolean")
+        )
+      for (op, method) <- List("EqualsEqualsToken" -> "isEmpty", "ExclamationEqualsToken" -> "isDefined") do
+        val r = comparison(op)
+        accepts(r)
+        assertNoDiff(r.scalaBody.trim, s"this.next.$method")
+      for op <- List("EqualsEqualsEqualsToken", "ExclamationEqualsEqualsToken") do refuses(comparison(op), "strict-null-optional")
     refuses(
       translate(
         block(ret(prop(thisKw, "next"))),

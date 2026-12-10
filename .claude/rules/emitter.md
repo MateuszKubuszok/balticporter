@@ -752,3 +752,19 @@ KIND; this is one about a MEMBER — a `Lowered` kind can translate three fabric
   the reference spread into the enclosing class (terser's tokenizer and parser state `S`), whose
   `S.f` reads the class's member, refused where a local shadows it or the class declares none.
   graphs-commons 59 -> 60, terser 41 -> 52; enclosing-function-binding refusal sites 340 -> 147.
+- (a) A missing primitive element is `undefined`, never `null`: strict equality with null is
+  always false, with the read still evaluated; loose equality with null tests absence. An unknown
+  or optional element may itself hold null and keeps `read-past-end`. Strict comparisons of an
+  optional with null or undefined are refused (`strict-null-optional`), since its one empty value
+  cannot distinguish them. Reference element reads that represent both absence and stored null as
+  null likewise refuse strict nullish comparisons (`strict-null-element`). A shadowing `undefined`
+  binding is no missing-value literal.
+- (a) A presence proof stops at a parameterless getter as at a call: its next read may be absent.
+  Every receiver segment is visited before its final field; a getter in the middle may return a
+  different field owner on the next read, so caching it would change JS's evaluation too.
+  A fill proves presence only under a truthiness or loose-null check and from a value whose type
+  excludes absence; `Any`, `AnyRef`, `Object`, `Matchable` and `Unit` prove nothing. A constructor
+  operand shadowed by a local, parameter or enclosing binding is no global wrapper class.
+- (a) Freshness follows a collection receiver's built-in `concat`/`slice`/`filter`, never a user
+  class's method with the same name. Copying a collection changes its representation, not its
+  numeric element type; a copy needing numeric conversion is refused (`array-element-conversion`).

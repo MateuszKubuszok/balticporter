@@ -857,6 +857,9 @@ private[dedicated] class BodyContext(
 
   private def translateIdentifier(name: String): String =
     val base = name match
+      case "undefined" if isBoundIdentifier(name) =>
+        refuse("shadowed-js-global")
+        snakeToCamel(name)
       case "undefined" => "null"
       case "Infinity"  => "Double.PositiveInfinity"
       case "NaN"       => "Double.NaN"
@@ -1516,6 +1519,8 @@ private[dedicated] class BodyContext(
     "ExclamationEqualsToken" -> true
   )
 
+  private val strictEqualities = Set("EqualsEqualsEqualsToken", "ExclamationEqualsEqualsToken")
+
   private val relational = Map("LessThanToken" -> "<", "LessThanEqualsToken" -> "<=", "GreaterThanToken" -> ">", "GreaterThanEqualsToken" -> ">=")
 
   private def translateBinaryExpr(node: RastNode): String =
@@ -1530,14 +1535,18 @@ private[dedicated] class BodyContext(
           val lhs     = translateExpr(instChildren.head)
           val rhs     = instChildren(1)
           val rhsName = rhs.text.getOrElse(rhs.children.headOption.flatMap(_.text).getOrElse("Any"))
-          // a JS wrapper object (`new String("x")`) has no Scala counterpart: every string, number or boolean the body holds is a primitive, which no wrapper class has as an instance
-          if wrapperClasses(rhsName) && rhs.kind == "Identifier" then s"{ val _ = $lhs; false }"
+          // A bound constructor value is not a class named by the reference.
+          if rhs.kind != "Identifier" || isBoundIdentifier(rhsName) then
+            refuse("instanceof-unknown-class")
+            "???"
           else if conventions.isClassName(rhsName) then
             // one of the library's own classes -- compile-time isInstanceOf
             s"$lhs.isInstanceOf[${memberIndex.testable(conventions.scalaClassName(rhsName))}]"
-          else if rhsName.head.isUpper && !scalaKeywords.contains(rhsName) && memberIndex.knowsType(rhsName) then
+          else if rhsName.headOption.exists(_.isUpper) && !scalaKeywords.contains(rhsName) && memberIndex.knowsType(rhsName) then
             // a class the reference declares; a generic one is tested with wildcards
             s"$lhs.isInstanceOf[${memberIndex.testable(rhsName)}]"
+          // JS primitives are never instances of the global wrapper constructors.
+          else if wrapperClasses(rhsName) then s"{ val _ = $lhs; false }"
           else
             // a JS built-in (`String`, `Object`, `Error`, `Map`) has no Scala class answering alike (a primitive string is no `String` instance in JS), and a constructor held in a value has no test
             refuse("instanceof-unknown-class")
@@ -1550,18 +1559,20 @@ private[dedicated] class BodyContext(
       case Some(op) if relational.contains(op) && comparedAbsentRead(children.head, children.last, relational(op)).isDefined =>
         comparedAbsentRead(children.head, children.last, relational(op)).get()
       // an equality against a read past the end answers what JS's comparison with `undefined` does
-      case Some(op) if equalities.contains(op) && equatedAbsentRead(children.head, children.last, equalities(op)).isDefined =>
-        equatedAbsentRead(children.head, children.last, equalities(op)).get()
+      case Some(op) if equalities.contains(op) && equatedAbsentRead(children.head, children.last, equalities(op), strictEqualities(op)).isDefined =>
+        equatedAbsentRead(children.head, children.last, equalities(op), strictEqualities(op)).get()
       case Some(op) =>
         val lhs = children.head
         val rhs = children.last
 
         // `x == null` on an optional value asks whether it is absent (JS `== null` also matches undefined)
-        def isNullish(n: RastNode) = n.kind == "NullKeyword" || n.kind == "UndefinedKeyword" || (n.kind == "Identifier" && n.text.contains("undefined"))
+        def isNullish(n: RastNode) = n.kind == "NullKeyword" || isUndefinedLiteral(n)
         val equality               = Set("EqualsEqualsEqualsToken", "EqualsEqualsToken", "ExclamationEqualsEqualsToken", "ExclamationEqualsToken")
         if equality(op) && (isNullish(lhs) || isNullish(rhs)) then
           val value = if isNullish(lhs) then rhs else lhs
+          if strictEqualities(op) && referenceElementRead(value) then refuse("strict-null-element")
           if exprType(value).exists(isOptionLike) then
+            if strictEqualities(op) then refuse("strict-null-optional")
             val negated = op.startsWith("Exclamation")
             return s"${translateExpr(value)}.${if negated then "isDefined" else "isEmpty"}"
 

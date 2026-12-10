@@ -139,6 +139,14 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
         (option, t)
       }
 
+  /** An element read whose reference representation cannot distinguish JS's null from an absent undefined. */
+  protected def referenceElementRead(node: RastNode): Boolean =
+    val n = unparenthesized(node)
+    if Set("AsExpression", "TypeAssertionExpression", "NonNullExpression")(n.kind) && n.children.nonEmpty then referenceElementRead(n.children.head)
+    else
+      n.kind == "ElementAccessExpression" && n.children.size >= 2 && !isWriteTarget(n) &&
+      tupleField(n.children.head, n.children(1)).isEmpty && objectApply(n.children.head).isEmpty && exprType(n).exists(absentIsNull)
+
   /** `a < b` (any of `<`, `<=`, `>`, `>=`) where an operand is a read past the end of numbers: JS compares `undefined` as NaN, false every way, which an absent `Option` answers; both operands are
     * evaluated, in order, whether the element is there or not. None where neither operand is such a read or the other is no number.
     */
@@ -171,22 +179,27 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
   /** `a === b` (or `!==`, `==`, `!=`) where one operand is a read past the end of primitive elements: JS's `undefined` equals no number, string or boolean, which an absent `Option` answers, and
     * `== null` holds for the absent element alone. Both operands are evaluated, in order. None where neither operand is such a read, or the other is no value of the element's kind.
     */
-  protected def equatedAbsentRead(lhs: RastNode, rhs: RastNode, negated: Boolean): Option[() => String] =
-    val (l, r) = (absentRead(lhs), absentRead(rhs))
+  protected def equatedAbsentRead(lhs: RastNode, rhs: RastNode, negated: Boolean, strict: Boolean): Option[() => String] =
+    def primitive(t: String) = numericTypes(t) || t == "Boolean" || t == "Char"
+    val (l, r)               = (absentRead(lhs).filter((_, t) => primitive(t)), absentRead(rhs).filter((_, t) => primitive(t)))
     if l.isDefined == r.isDefined then None
     else
       val ((option, t), other) = if l.isDefined then (l.get, rhs) else (r.get, lhs)
-      val nullish              = other.kind == "NullKeyword" || other.kind == "UndefinedKeyword" || (other.kind == "Identifier" && other.text.contains("undefined"))
+      val nullish              = other.kind == "NullKeyword" || isUndefinedLiteral(other)
       val comparable           = exprType(other).exists(o => numericTypes(o) && numericTypes(t) || o == t && (o == "Boolean" || o == "String"))
-      Option.when(nullish || comparable) { () =>
-        if nullish then s"${option()}.${if negated then "isDefined" else "isEmpty"}"
-        else
-          val (o, v, e) = (freshLabel("o"), freshLabel("v"), freshLabel("e"))
-          val test      =
-            if l.isDefined then s"{ val $o = ${option()}; val $v = ${translateExpr(other)}; $o.exists($e => $e == $v) }"
-            else s"{ val $v = ${translateExpr(other)}; ${option()}.exists($e => $e == $v) }"
-          if negated then s"!($test)" else test
-      }
+      val shadowedUndefined    = other.kind == "Identifier" && other.text.contains("undefined") && isBoundIdentifier("undefined")
+      if shadowedUndefined then None
+      else
+        Option.when(nullish || comparable) { () =>
+          if strict && other.kind == "NullKeyword" then s"{ val _ = ${option()}; ${if negated then "true" else "false"} }"
+          else if nullish then s"${option()}.${if negated then "isDefined" else "isEmpty"}"
+          else
+            val (o, v, e) = (freshLabel("o"), freshLabel("v"), freshLabel("e"))
+            val test      =
+              if l.isDefined then s"{ val $o = ${option()}; val $v = ${translateExpr(other)}; $o.exists($e => $e == $v) }"
+              else s"{ val $v = ${translateExpr(other)}; ${option()}.exists($e => $e == $v) }"
+            if negated then s"!($test)" else test
+        }
 
   /** The buffer type of `const xs = []` whose last read is the body's own `return xs`, read off the declared result: JS returns the array itself, and a buffer of the result's element type holds every
     * element the result admits. None where the local or that return sits in a nested function, or the result names no element type the body can write.
@@ -211,6 +224,7 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
     val n    = unparenthesized(node)
     val call = Option.when(n.kind == "CallExpression")(n.children).flatMap(_.headOption).filter(c => c.kind == "PropertyAccessExpression" && c.children.size == 2)
     val ok   = call.exists { c =>
+      exprType(c.children.head).exists(t => extractElementType(t).isDefined && !memberIndex.knowsType(baseName(t))) &&
       c.children(1).text.exists(Set("concat", "slice", "filter")) &&
       // `concat` appends a non-array argument as ONE element, which no Scala `concat` does
       (!c.children(1).text.contains("concat") || n.children.drop(1).forall(a => exprType(a).flatMap(extractElementType).isDefined))
@@ -225,6 +239,8 @@ private[dedicated] trait BodyArrays extends BodyBounds with BodyStrings:
   protected def checkAtSlot(node: RastNode, slot: String): Unit =
     if freshCopy(node, slot).isDefined then
       for have <- exprType(node); he <- extractElementType(have); we <- extractElementType(memberIndex.dealias(slot)) do
+        val (from, to) = (baseName(memberIndex.dealias(he)), baseName(memberIndex.dealias(we)))
+        if from != to && numericTypes(from) && numericTypes(to) then refuse("array-element-conversion")
         checkTypeCompatibility(he, we, subtypes = handOverConversions.contains(baseName(memberIndex.dealias(slot))))
     else exprType(node).foreach(checkTypeCompatibility(_, slot))
 
