@@ -222,7 +222,9 @@ map and says so quietly. The `port-report/<main class>/` directory is the MEASUR
   the sibling's reference declaration and took its spelling (a `load(Animation, …)` parameter
   derived the sibling's `Nullable[ArrayBuffer[…]]`); the two overloads then clashed in erasure and
   NEITHER was retyped. A java sibling whose parameters match the candidate better, or as well and
-  with the candidate's own access, claims it first. gltf hand-suite errors 20 -> 19.
+  with the candidate's own access, claims it first. Static and instance methods read different
+  reference owners; only Java siblings on the same side may claim a candidate (cross-owner matching
+  withheld one instance nullability row). gltf hand-suite errors 20 -> 19.
 - **Divergences**: `divergence-investigator` (`.claude/agents/divergence-investigator.md`), one row
   per invocation, reads the reference repo's git history, `docs/` and `.rescale/data/*.tsv`.
   `justified` names the rule or injection to carry. `unjustified` splits by KIND: BEHAVIOUR or

@@ -415,10 +415,32 @@ class ReferencePolicySpec extends FunSuite:
         |}
         |""".stripMargin
     val ref =
-      """package sge.gfx
+      """package ported.example.gfx
         |import lowlevel.Nullable
         |class Loader {
         |  def load(all: Nullable[Seq[String]], depth: Int): Unit = ()
+        |}
+        |""".stripMargin
+    val p         = SpoonTir.fromSource(javaSrc2)
+    val r         = ReferencePolicy.derive(p, refDecls(ref), p.units.map(_.symbol).toSet, Map.empty, Set.empty, Set.empty)
+    val nullables = r.policy.rows.filter(_.family == DerivedPolicy.Family.NullableMember).map(_.upstream)
+    assert(clue(nullables).exists(_.endsWith("#all")), r.policy.rows.mkString("\n"))
+    assert(!nullables.exists(_.endsWith("#one")), r.policy.rows.mkString("\n"))
+  }
+
+  test("a static overload cannot claim an instance member's reference declaration") {
+    val javaSrc2 =
+      """package com.example.gfx;
+        |public class Loader {
+        |  public void load(String all) { }
+        |  private static void load(CharSequence one) { }
+        |}
+        |""".stripMargin
+    val ref =
+      """package ported.example.gfx
+        |import example.nullability.Nullable
+        |class Loader {
+        |  def load(all: Nullable[CharSequence]): Unit = ()
         |}
         |""".stripMargin
     val p         = SpoonTir.fromSource(javaSrc2)

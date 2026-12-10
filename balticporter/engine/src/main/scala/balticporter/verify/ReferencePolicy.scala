@@ -333,7 +333,10 @@ object ReferencePolicy:
             // which java NAMES are overloaded here: their rows are keyed by descriptor
             val nameCounts = cd.body.collect { case d: Tree.DefDef => program.symbolOf(d.symbol).map(_.name) }.flatten.groupBy(identity).view.mapValues(_.size).toMap
             def javaOverloads(ms: Symbol, arity: Int): List[(Symbol, Tree.DefDef)] =
-              cd.body.collect { case d: Tree.DefDef if d.paramss.flatten.size == arity => program.symbolOf(d.symbol).filter(_.name == ms.name).map(_ -> d) }.flatten
+              cd.body.collect {
+                case d: Tree.DefDef if d.paramss.flatten.size == arity =>
+                  program.symbolOf(d.symbol).filter(s => s.name == ms.name && s.flags.isStatic == ms.flags.isStatic).map(_ -> d)
+              }.flatten
             cd.body.foreach {
               case d: Tree.DefDef =>
                 program.symbolOf(d.symbol).filter(s => !s.name.contains('$') && s.name != "<init>").foreach { ms =>
