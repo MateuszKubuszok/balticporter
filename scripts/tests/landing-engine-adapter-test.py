@@ -110,7 +110,7 @@ class EngineTest(unittest.TestCase):
         tasks = [args[-1] for label, args in engine.calls if label in ("test-full", "publish-local")]
         self.assertTrue(all(f'set ThisBuild / version := "{VERSION}"' in t for t in tasks))
         self.assertTrue(all('Tags.limit(Tags.ForkedTestGroup, 1)' in t for t in tasks))
-        self.assertTrue(all('Seq("-Xmx2g")' in t for t in tasks))
+        self.assertTrue(all('set ThisBuild / Test / javaOptions += "-Xmx2g"' in t for t in tasks))
         for label, args in engine.calls:
             if label != "git":
                 self.assertEqual(args[:4], ["/trusted/sdkman-launcher", "--ivy-home", str(self.ivy), str(self.checkout)])

@@ -180,10 +180,10 @@ class Engine:
                     print(f"engine adapter cleanup also failed: {error}", file=sys.stderr)
 
     def settings(self):
-        # Session settings affect every aggregated row without changing committed source.
+        # Build-scoped heap defaults preserve project-specific test JVM properties.
         return (f'set ThisBuild / version := "{self.version}"; '
                 'set Global / concurrentRestrictions += Tags.limit(Tags.ForkedTestGroup, 1); '
-                'set every Test / javaOptions ++= Seq("-Xmx2g"); ')
+                'set ThisBuild / Test / javaOptions += "-Xmx2g"; ')
 
     def sbt(self, launcher, tasks, label):
         return self.command([*launcher, str(self.checkout), self.settings() + tasks], label)
