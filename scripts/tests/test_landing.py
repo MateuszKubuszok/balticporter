@@ -25,15 +25,30 @@ class Remote(landing.Controller):
     workflow_conclusion = "success"
     checks_conclusion = "success"
     pr_head = None
-    created = 0
+    created = 1
     interrupted_create = False
+    pr_source = None
+    pr_branch = None
+    pr_draft = False
+    rest_draft = None
+    workflow_event = None
+    workflow_associations = None
+    workflow_source = None
+    workflow_source_id = None
+    omit_fork_associations = True
 
     def api(self, node, path):
         head = self.state["repositories"][node["id"]]["head"]
         if "actions/workflows/" in path:
             return [{"workflow_runs": [{"id": 12, "run_attempt": 1,
                 "head_sha": self.workflow_head or head, "status": "completed",
-                "conclusion": self.workflow_conclusion, "event": "push"}]}]
+                "conclusion": self.workflow_conclusion,
+                "event": self.workflow_event or ("push" if node["publish_workflow"] in path else "pull_request"),
+                "head_branch": node["base"] if node["publish_workflow"] in path else node["branch"],
+                "pull_requests": ([] if self.omit_fork_associations and node.get("source_github", node["github"]) != node["github"] else [{"number": 1}]) if self.workflow_associations is None else self.workflow_associations,
+                "head_repository": {"full_name": self.workflow_source or node.get("source_github", node["github"]),
+                                    "id": self.workflow_source_id or (2 if node.get("source_github", node["github"]) != node["github"] else 1)},
+                "repository": {"full_name": node["github"], "id": 1}}]}]
         if "check-runs" in path:
             return [{"check_runs": [{"id": 13, "name": "Test", "head_sha": head,
                                      "status": "completed", "conclusion": self.checks_conclusion}]}]
@@ -41,10 +56,21 @@ class Remote(landing.Controller):
 
     def gh(self, node, *args):
         head = self.pr_head or self.state["repositories"][node["id"]]["head"]
+        source = self.pr_source or node.get("source_github", node["github"])
         value = {"number": 1, "headRefOid": head, "state": "OPEN", "url": "fixture:pr/1",
-                 "baseRefName": node["base"], "reviewDecision": "APPROVED", "isCrossRepository": False}
-        if args[:2] == ("pr", "list"):
-            return [value] if self.created else []
+                 "baseRefName": node["base"], "headRefName": self.pr_branch or node["branch"],
+                 "headRepository": {"nameWithOwner": source}, "headRepositoryOwner": {"login": source.split('/')[0]},
+                 "reviewDecision": "APPROVED", "isCrossRepository": source != node["github"], "isDraft": self.pr_draft}
+        if args == ("api", f"repos/{node['github']}/pulls/1"):
+            return {"number": 1, "state": "open", "draft": self.pr_draft if self.rest_draft is None else self.rest_draft,
+                    "head": {"sha": head, "ref": self.pr_branch or node["branch"],
+                             "repo": {"full_name": source, "id": 2 if source != node["github"] else 1}},
+                    "base": {"ref": node["base"], "sha": self.state["repositories"][node["id"]]["base"],
+                             "repo": {"full_name": node["github"], "id": 1}}}
+        if args[:2] == ("api", "--method"):
+            assert f"repos/{node['github']}/pulls" in args
+            assert f"head={node.get('source_github', node['github']).split('/')[0]}:{node['branch']}" in args
+            return [[{"number": 1}]] if self.created else [[]]
         if args[:2] == ("pr", "view"):
             return value
         raise AssertionError(args)
@@ -145,6 +171,8 @@ class LandingTest(unittest.TestCase):
                 "origin": str(bare), "depends_on": [dependency], "adapter": [sys.executable], "artifacts": [],
                 "inputs": ["version.txt"], "pin_bindings": {dependency: ["api"]},
                 "version_template": "0.1.0-{head}-SNAPSHOT"}
+        node.pop("source_github", None)
+        node.pop("source_origin", None)
         return node
 
     def fixture_adapter(self, controller):
@@ -169,6 +197,186 @@ class LandingTest(unittest.TestCase):
             raise AssertionError(operation)
         return adapter
 
+    def configure_fork(self):
+        fork = self.root / "personal-fork.git"
+        self.shell(["git", "clone", "--bare", str(self.bare), str(fork)])
+        url = "https://github.com/personal/project.git"
+        self.shell(["git", "config", f"url.{fork}.insteadOf", url], self.repo)
+        self.node.update(source_github="personal/project", source_origin=url)
+        return fork
+
+    def test_engine_ci_failure_never_moves_upstream_base(self):
+        controller = self.controller()
+        controller.checks_conclusion = "failure"
+        with self.assertRaisesRegex(landing.Refused, "required check.*failure"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertEqual(landing.remote_oid(self.node, "topic"), self.head)
+        self.assertTrue(controller.passed(self.node, "pr"))
+        self.assertNotIn("framework:land", controller.state["steps"])
+        self.assertNotIn("framework:publish", controller.state["steps"])
+
+    def test_explicit_fork_push_and_pr_leave_upstream_unchanged_until_land(self):
+        fork = self.configure_fork()
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertIsNone(landing.remote_oid(self.node, "topic"))
+        self.assertEqual(landing.remote_oid(self.node, "topic", str(fork)), self.head)
+        self.assertEqual(controller.pr_source_ref(self.node), "personal:topic")
+        controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
+        self.assertEqual(self.oid(), self.head)
+
+    def test_engine_pr_source_branch_and_head_rechecked_before_land(self):
+        self.configure_fork()
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        for field, wrong in (("pr_source", "stranger/project"), ("pr_branch", "other"), ("pr_head", self.base)):
+            with self.subTest(field=field):
+                setattr(controller, field, wrong)
+                with self.assertRaisesRegex(landing.Refused, "PR head"):
+                    controller.resume()
+                self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+                setattr(controller, field, None)
+
+    def test_moved_fork_feature_invalidates_gate(self):
+        fork = self.configure_fork()
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        self.shell(["git", "--git-dir", str(fork), "update-ref", "refs/heads/topic", self.base])
+        with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+            controller.resume()
+        self.assertEqual(controller.state["steps"]["framework:gate"]["status"], "invalidated")
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_changed_fork_config_and_legacy_checkpoint_refuse(self):
+        self.configure_fork()
+        controller = self.controller("framework:push")
+        controller.resume()
+        config = json.loads(self.config.read_text())
+        config["repositories"][0].update(source_github="stranger/project", source_origin="https://github.com/stranger/project.git")
+        self.config.write_text(json.dumps(config))
+        with self.assertRaisesRegex(landing.Refused, "configuration changed"):
+            controller.resume()
+        saved = json.loads((self.directory / "state.json").read_text())
+        del saved["checkpoint_protocol"]
+        (self.directory / "state.json").write_text(json.dumps(saved))
+        with self.assertRaisesRegex(landing.Refused, "old checkpoint"):
+            Remote(self.directory)
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_fork_url_name_mismatch_and_base_feature_alias_refuse(self):
+        self.node.update(source_github="personal/project", source_origin="https://github.com/other/project.git")
+        with self.assertRaisesRegex(landing.Refused, "exact configured"):
+            self.controller()
+        self.node.pop("source_origin")
+        with self.assertRaisesRegex(landing.Refused, "configured together"):
+            self.controller()
+        self.node.pop("source_github")
+        self.node["branch"] = "master"
+        with self.assertRaisesRegex(landing.Refused, "feature branch must differ"):
+            self.controller()
+
+    def test_push_workflow_cannot_substitute_for_pr_ci(self):
+        controller = self.controller("framework:ci")
+        controller.workflow_event = "push"
+        with self.assertRaises(landing.Waiting):
+            controller.resume(once=True)
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertFalse(controller.passed(self.node, "ci"))
+
+    def test_empty_fork_run_association_requires_exact_proven_repository(self):
+        self.configure_fork()
+        controller = self.controller("framework:ci")
+        controller.workflow_associations = []
+        for field, wrong in (("workflow_source", "stranger/project"), ("workflow_source_id", 999)):
+            with self.subTest(field=field):
+                setattr(controller, field, wrong)
+                with self.assertRaises(landing.Waiting):
+                    controller.resume(once=True)
+                self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+                setattr(controller, field, None)
+                controller.state["steps"]["framework:ci"]["next_poll"] = 0
+        controller.resume()
+        self.assertTrue(controller.passed(self.node, "ci"))
+
+    def test_nonempty_wrong_pr_association_cannot_prove_fork_ci(self):
+        self.configure_fork()
+        controller = self.controller("framework:ci")
+        controller.workflow_associations = [{"number": 999}]
+        with self.assertRaises(landing.Waiting):
+            controller.resume(once=True)
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertFalse(controller.passed(self.node, "ci"))
+
+    def test_supplied_pr_association_identity_must_not_contradict_captured_source_or_base(self):
+        self.configure_fork()
+        controller = self.controller("framework:ci")
+        controller.resume("framework:pr")
+        # Actual Actions association payloads can supply id/url/name without full_name.
+        association = {"number": 1,
+            "head": {"sha": self.head, "ref": "topic", "repo": {
+                "id": 2, "url": "https://api.github.com/repos/personal/project", "name": "project"}},
+            "base": {"sha": self.base, "ref": "master", "repo": {
+                "id": 1, "url": "https://api.github.com/repos/fixture/project", "name": "project"}}}
+        controller.workflow_associations = [association]
+        self.assertEqual(controller.workflow(self.node, "ci.yml")["id"], 12)
+        for side in ("head", "base"):
+            for field, wrong in (("sha", "f" * 40), ("ref", "other"), ("id", 999), ("full_name", "stranger/project")):
+                with self.subTest(side=side, field=field):
+                    contradictory = json.loads(json.dumps(association))
+                    target = contradictory[side] if field in ("sha", "ref") else contradictory[side]["repo"]
+                    target[field] = wrong
+                    controller.workflow_associations = [contradictory]
+                    with self.assertRaises(landing.Waiting):
+                        controller.workflow(self.node, "ci.yml")
+        controller.workflow_associations = [association]
+        controller.resume()
+        self.assertTrue(controller.passed(self.node, "ci"))
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_draft_pr_never_advances_base_or_promotes_itself(self):
+        self.configure_fork()
+        controller = self.controller("framework:land")
+        controller.pr_draft = True
+        controller.resume("framework:pr")
+        self.assertTrue(controller.state["steps"]["framework:pr"]["evidence"]["isDraft"])
+        with self.assertRaisesRegex(landing.Refused, "PR is draft"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertFalse(controller.passed(self.node, "ci"))
+        self.assertNotIn("framework:land", controller.state["steps"])
+        # External readiness alone permits retry; the controller never toggles draft state.
+        controller.pr_draft = False
+        controller.rest_draft = True
+        with self.assertRaisesRegex(landing.Refused, "authoritative PR"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        controller.rest_draft = False
+        controller.resume("framework:ci")
+        controller.pr_draft = True
+        with self.assertRaisesRegex(landing.Refused, "PR is draft"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        controller.pr_draft = False
+        controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
+
+    def test_interrupted_engine_landing_reconciles_without_rewriting(self):
+        controller = self.controller("framework:land")
+        land = controller.land
+        def interrupted(node):
+            result = land(node)
+            raise KeyboardInterrupt()
+        with patch.object(controller, "land", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
+        resumed = Remote(self.directory)
+        resumed.resume()
+        self.assertTrue(resumed.state["steps"]["framework:land"]["evidence"]["reconciled"])
+        self.assertEqual(self.oid(), self.head)
+
     def test_stop_boundary_runs_gate_without_push_and_cannot_expand(self):
         controller = self.controller("framework:gate")
         controller.resume()
@@ -183,6 +391,8 @@ class LandingTest(unittest.TestCase):
             controller.resume()
         self.assertEqual(landing.remote_oid(self.node, "master"), self.head)
         self.assertTrue(controller.passed(self.node, "snapshot"))
+        self.assertTrue(controller.passed(self.node, "pr"))
+        self.assertTrue(controller.passed(self.node, "land"))
         self.assertTrue(http.call_args.args[0].endswith(f"framework_3-{self.head}-SNAPSHOT.pom"))
         self.assertNotIn("maven-metadata", http.call_args.args[0])
 
@@ -198,6 +408,7 @@ class LandingTest(unittest.TestCase):
         self.assertEqual(resumed.state["steps"]["framework:push"]["status"], "running")
         resumed.resume()
         self.assertTrue(resumed.state["steps"]["framework:push"]["evidence"]["reconciled"])
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
 
     def test_moved_head_invalidates_previously_passed_gate(self):
         controller = self.controller("framework:gate")
@@ -307,11 +518,14 @@ class LandingTest(unittest.TestCase):
         self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
 
     def test_interrupted_pr_creation_reuses_existing_pr(self):
-        self.node.update(kind="consumer", adapter=[sys.executable], artifacts=[], version_template="0.1.0-{head}-SNAPSHOT")
+        self.configure_fork()
         controller = self.controller("framework:pr")
+        controller.created = 0
         original_command = landing.command
         def create(argv, cwd, request=None):
             if argv[:3] == ["gh", "pr", "create"]:
+                self.assertEqual(argv[argv.index("--head") + 1], "personal:topic")
+                self.assertEqual(argv[argv.index("--repo") + 1], "fixture/project")
                 controller.created = 1
                 raise KeyboardInterrupt()
             return original_command(argv, cwd, request)
@@ -482,6 +696,7 @@ class LandingTest(unittest.TestCase):
         self.assertTrue(resumed.passed(self.node, "snapshot"))
 
     def test_real_batch_helper_three_repositories_with_two_interruption_boundaries(self):
+        self.configure_fork()
         provider = self.consumer("base")
         downstream = self.consumer("downstream", "base")
         fixture = str(Path(__file__).parent / "fixtures" / "landing_adapter.py")

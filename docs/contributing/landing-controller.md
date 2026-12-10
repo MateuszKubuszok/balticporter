@@ -35,8 +35,10 @@ The ordered phases are:
 3. Engine `batch-proof`: a mandatory repository-owned command verifies the whole local
    chain against those captured commits. It must report every node's platform coverage
    and private publication for each upstream provider.
-4. Engine `push`, `ci`, `publish`, `snapshot`: one normal push, exact-head CI and publish
-   workflow results, then literal POM proofs from the configured HTTPS repository.
+4. Engine `push`, `pr`, `ci`, `land`, `publish`, `snapshot`: push the captured head to a
+   feature branch, create/reuse its upstream PR, prove exact-head PR CI, then fast-forward
+   upstream base to the unchanged signed head. Only after landing may the upstream-base
+   publish workflow and exact-version POM proof pass.
 5. Consumers in dependency order: `gate` in Central mode, `push`, `pr`, `ci`, `land`;
    providers with configured artifacts also run `publish` and `snapshot` before their
    dependents proceed.
@@ -57,7 +59,7 @@ require separate runs. Each repository entry requires:
 |---|---|
 | `id`, `kind` | Unique ID; `engine` or `consumer` |
 | `path`, `origin`, `github` | Absolute isolated checkout, exact origin URL, GitHub owner/repository |
-| `base`, `branch` | Destination base branch; consumer PR feature branch |
+| `base`, `branch` | Destination base branch; engine or consumer PR feature branch |
 | `allowed_signers` | Allowed OpenPGP primary-key fingerprints |
 | `required_platforms` | Explicit platform coverage, e.g. `jvm`, `js`, `native` |
 | `ci_workflows`, `required_checks` | Workflow IDs/filenames and nonempty required check/context names |
@@ -65,6 +67,42 @@ require separate runs. Each repository entry requires:
 | `sdkman_launcher` | Trusted argument prefix for the checkout-aware SDKMAN launcher |
 | `ivy_home`, `central_ivy_home` | Shared local proof repository; optional distinct final Central-mode home |
 | `inputs` | Additional absolute or checkout-relative files that affect verification |
+
+`branch` must differ from `base`. Every repository, including the engine, uses feature
+push → upstream PR → PR CI → signed fast-forward landing; a successful feature push
+never authorizes moving the base. The PR phase may record a draft, but CI proof and
+landing require explicit `isDraft: false`, consistent with the authoritative REST draft
+flag. Mark a PR ready externally after its prerequisites pass; the controller never
+promotes a draft. Both CI and landing recheck the PR's exact source
+repository, owner, branch and head. CI workflow evidence must be a `pull_request` run
+associated with that PR; publication evidence must be a `push` run on upstream `base`.
+The authoritative REST PR response supplies source/base repository numeric IDs, which
+are captured and rechecked with names, branches and SHA. CI runs must match those IDs
+and names. GitHub sometimes returns an empty `pull_requests` list for fork runs; this
+absence is accepted only for an explicitly configured fork whose other exact identities
+match the rechecked PR. A nonempty association naming another PR cannot supply proof.
+Any supplied association head/base SHA, branch, repository ID or full name must also
+match the captured identities. Missing optional association fields are accepted;
+GitHub's repository `id`/`url`/`name` shape does not require `full_name`.
+
+Optional `source_github` and `source_origin` select a pre-existing, explicitly trusted
+feature-source fork. Configure both or neither. `source_github` is the exact
+`owner/repository`; `source_origin` must be its matching GitHub HTTPS or SSH URL.
+With neither field the source is the upstream `github`/`origin`. For example:
+
+```json
+{
+  "source_github": "personal/framework",
+  "source_origin": "https://github.com/personal/framework.git"
+}
+```
+
+Only feature refs are pushed to this source. PR creation targets upstream `github` and
+uses `personal:branch` for a fork; only signed `land` pushes to upstream `origin`/`base`.
+Arbitrary fork PRs, mismatched source names/URLs, moved source refs, and source-config
+changes refuse. Fork creation and repository-rule administration remain external setup.
+The controller never bypasses rules or rewrites history to create a branch. If a normal
+feature push is rejected, it stops with evidence and leaves the upstream base unchanged.
 
 An engine additionally requires `batch_proof` argv, `publish_workflow`, and an HTTPS
 `snapshot_repository`. Its adapter discovers published coordinates from actual private
@@ -170,7 +208,9 @@ own that procedure and must shut down each sbt server they start, including fail
 
 ## Proof and recovery rules
 
-State, events and per-attempt logs live under the ignored run directory. State writes
+State, events and per-attempt logs live under the ignored run directory. Checkpoints
+record the `pr-before-land-v1` protocol. Older direct-to-base checkpoints are rejected;
+create a new plan rather than editing their state to replay them under this sequence. State writes
 are atomic; an OS-held lock prevents concurrent resumes of that run. Interrupted actions
 inherit that lock in child processes, so controller interruption cannot launch overlapping
 work while an adapter remains alive. Interrupted actions
@@ -198,11 +238,13 @@ coordinates and an available JAR. Metadata/POM URLs, hashes and resolved timesta
 are retained. Metadata 404 is irrelevant when the literal POM succeeds. Ivy-local
 availability or an old green run does not satisfy remote proof.
 
-Landing refreshes PR and CI state, verifies every new commit's authorized OpenPGP signature
-and linear ancestry, and performs a normal push of that unchanged head. It never invokes a
+Engine and consumer landing refresh PR and CI state, verify every new commit's authorized
+OpenPGP signature and linear ancestry, and perform a normal push of that unchanged head.
+They never invoke a
 merge helper that can replay an already-tested commit. A divergent concurrent remote
 advance rejects the push; there is no forced update. Closing/commenting on PRs and rebasing
-other branches are deliberately separate operations.
+other branches are deliberately separate operations. Only the `land` phase may advance
+the captured upstream base; push/PR/CI failures leave it unchanged.
 
 `resume --once` returns exit 3 while awaiting remote results. Otherwise the controller
 polls every five minutes, with persisted next-poll/deadline state. Failure exits 1 with
@@ -217,4 +259,6 @@ remote CI/HTTP and adapter boundaries, and verify real signed pushes to temporar
 repositories. They require a runtime that permits GPG agent sockets; they never use the
 user's signing key or production remotes. The three-repository integration case executes
 the actual batch helper through JSON subprocesses, validates real temporary POM/JAR
-receipts, and resumes after both provider publication and engine push checkpoint loss.
+receipts, and resumes after both provider publication and fork feature-push checkpoint loss.
+Additional cases prove engine CI failure cannot move upstream, fork/source mismatch and
+moved-head refusal, legacy-checkpoint rejection, and interrupted signed landing recovery.

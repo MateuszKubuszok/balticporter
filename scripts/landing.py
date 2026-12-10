@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 
 COMMAND_LOG = contextvars.ContextVar("command_log", default=None)
 RUN_LOCK_FD = contextvars.ContextVar("run_lock_fd", default=None)
+CHECKPOINT_PROTOCOL = "pr-before-land-v1"
 
 class Refused(Exception):
     pass
@@ -73,8 +74,8 @@ def clean(node):
         raise Refused("finish the in-progress git operation first")
 
 
-def remote_oid(node, branch):
-    rows = git(node, "ls-remote", "--refs", "origin", f"refs/heads/{branch}").splitlines()
+def remote_oid(node, branch, remote="origin"):
+    rows = git(node, "ls-remote", "--refs", remote, f"refs/heads/{branch}").splitlines()
     return rows[0].split()[0] if rows else None
 
 
@@ -123,7 +124,7 @@ def inputs(node):
 
 def phases(node):
     if node["kind"] == "engine":
-        return ["gate", "batch-proof", "push", "ci", "publish", "snapshot"]
+        return ["gate", "batch-proof", "push", "pr", "ci", "land", "publish", "snapshot"]
     return (["repin"] if node.get("depends_on") else []) + ["gate", "push", "pr", "ci", "land"] + (["publish", "snapshot"] if node.get("artifacts") else [])
 
 
@@ -190,6 +191,18 @@ def read_config(path):
             for key in ("base", "branch", "github", "origin", "allowed_signers", "ci_workflows", "required_checks", "required_platforms"):
                 if not node.get(key):
                     raise Refused(f"{node['id']}: missing {key}")
+            if node["branch"] == node["base"]:
+                raise Refused("feature branch must differ from the landing base")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", node["github"]):
+                raise Refused("github must name an exact owner/repository")
+            if ("source_github" in node) != ("source_origin" in node):
+                raise Refused("source_github and source_origin must be configured together")
+            if "source_github" in node:
+                name = node["source_github"]
+                urls = {f"https://github.com/{name}.git", f"https://github.com/{name}",
+                        f"git@github.com:{name}.git", f"ssh://git@github.com/{name}.git"}
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) or node["source_origin"] not in urls:
+                    raise Refused("source_origin must match the exact configured GitHub source repository")
             if node["kind"] == "engine" and (not (node.get("gate") or node.get("adapter")) or not (node.get("artifacts") or node.get("snapshot_repository")) or not node.get("publish_workflow")):
                 raise Refused("engine requires gate argv, snapshot coordinates/repository and publish_workflow")
             if node["kind"] == "engine" and not node.get("batch_proof"):
@@ -227,7 +240,7 @@ def plan(config_path, run_dir, until):
     run = Path(run_dir).resolve()
     if run.exists():
         raise Refused("run directory already exists; use status/resume")
-    state = {"schema_version": 1, "config_path": str(Path(config_path).resolve()),
+    state = {"schema_version": 1, "checkpoint_protocol": CHECKPOINT_PROTOCOL, "config_path": str(Path(config_path).resolve()),
              "config_digest": digest(config), "config": config, "authorized_until": until,
              "repositories": {}, "steps": {}}
     for node in config["repositories"]:
@@ -250,6 +263,8 @@ class Controller:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.state = json.loads((self.directory / "state.json").read_text())
+        if self.state.get("checkpoint_protocol") != CHECKPOINT_PROTOCOL:
+            raise Refused("old checkpoint protocol cannot prove PR-before-land; create a new plan")
         self.config = self.state["config"]
 
     def save(self):
@@ -322,13 +337,15 @@ class Controller:
         if stable_inputs(inputs(node)) != stable_inputs(saved["inputs"]) or git(node, "submodule", "status", "--recursive") != saved["submodules"]:
             raise IdentityChanged("adapter/toolchain inputs or submodules changed; old proof invalid")
         actual = remote_oid(node, node["base"])
-        own_phase = "push" if node["kind"] == "engine" else "land"
-        own_step = self.state["steps"].get(self.key(node, own_phase), {})
+        own_step = self.state["steps"].get(self.key(node, "land"), {})
         permitted = {saved["base"]}
         if own_step.get("status") in ("running", "passed"):
             permitted.add(saved["head"])
         if actual not in permitted or own_step.get("status") == "passed" and actual != saved["head"]:
             raise IdentityChanged("base moved; old proof invalid, refresh and rerun gates")
+        pushed = self.state["steps"].get(self.key(node, "push"), {})
+        if pushed.get("status") == "passed" and remote_oid(node, node["branch"], node.get("source_origin", "origin")) != saved["head"]:
+            raise IdentityChanged("feature source head moved; old proof invalid")
 
     def request(self, node):
         saved = self.state["repositories"][node["id"]]
@@ -501,15 +518,16 @@ class Controller:
     def push(self, node):
         self.check_all()
         saved = self.state["repositories"][node["id"]]
-        target = node["base"] if node["kind"] == "engine" else node["branch"]
-        actual = remote_oid(node, target)
+        target = node["branch"]
+        source = node.get("source_origin", "origin")
+        actual = remote_oid(node, target, source)
         signed_chain(node, saved["base"], saved["head"])
         if actual == saved["head"]:
             return {"remote_head": actual, "reconciled": True}
-        if node["kind"] == "engine" and actual != saved["base"]:
-            raise Refused("base moved before push")
-        git(node, "push", "origin", f"{saved['head']}:refs/heads/{target}")
-        if remote_oid(node, target) != saved["head"]:
+        if actual is not None:
+            raise Refused("feature branch already exists at another head; choose a fresh branch")
+        git(node, "push", source, f"{saved['head']}:refs/heads/{target}")
+        if remote_oid(node, target, source) != saved["head"]:
             raise Refused("push postcondition does not match captured head")
         return {"remote_head": saved["head"]}
 
@@ -520,39 +538,129 @@ class Controller:
         pages = self.gh(node, "api", "--paginate", "--slurp", f"repos/{node['github']}/{path}")
         return pages
 
+    def pr_source_ref(self, node):
+        source = node.get("source_github", node["github"])
+        return f"{source.split('/')[0]}:{node['branch']}" if source != node["github"] else node["branch"]
+
+    def validate_pr(self, node, actual, reviews=False):
+        source = node.get("source_github", node["github"])
+        if (actual.get("state") != "OPEN"
+                or actual.get("headRefOid") != self.state["repositories"][node["id"]]["head"]
+                or actual.get("baseRefName") != node["base"]
+                or actual.get("headRefName") != node["branch"]
+                or actual.get("headRepository", {}).get("nameWithOwner") != source
+                or actual.get("headRepositoryOwner", {}).get("login") != source.split('/')[0]
+                or actual.get("isCrossRepository") is not (source != node["github"])):
+            raise Refused("PR head/base/state or exact configured source repository changed")
+        if reviews and actual.get("isDraft") is not False:
+            raise Refused("PR is draft or readiness is unknown; mark it ready before CI proof or landing")
+        if reviews and actual.get("reviewDecision") in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+            raise Refused("PR review requirements are not satisfied")
+        return actual
+
+    def pr_repositories(self, node, number, expected=None, is_draft=None):
+        actual = self.gh(node, "api", f"repos/{node['github']}/pulls/{number}")
+        head, base = actual.get("head", {}), actual.get("base", {})
+        source = node.get("source_github", node["github"])
+        source_repo, base_repo = head.get("repo") or {}, base.get("repo") or {}
+        ids = {"source_repository_id": source_repo.get("id"), "base_repository_id": base_repo.get("id")}
+        if (actual.get("number") != number or actual.get("state") != "open"
+                or type(is_draft) is not bool or actual.get("draft") is not is_draft
+                or head.get("sha") != self.state["repositories"][node["id"]]["head"]
+                or head.get("ref") != node["branch"] or base.get("ref") != node["base"]
+                or base.get("sha") != self.state["repositories"][node["id"]]["base"]
+                or source_repo.get("full_name") != source or base_repo.get("full_name") != node["github"]
+                or any(type(value) is not int or value <= 0 for value in ids.values())
+                or expected is not None and any(expected.get(key) != value for key, value in ids.items())):
+            raise Refused("authoritative PR source/base identity or draft state changed")
+        return ids
+
+    def find_prs(self, node):
+        # gh pr list --head does not support owner:branch. REST does, and paginates.
+        source = node.get("source_github", node["github"])
+        pages = self.gh(node, "api", "--method", "GET", "--paginate", "--slurp",
+                        f"repos/{node['github']}/pulls", "-f", f"head={source.split('/')[0]}:{node['branch']}",
+                        "-f", f"base={node['base']}", "-f", "state=all", "-f", "per_page=100")
+        fields = "number,headRefOid,state,url,baseRefName,headRefName,headRepository,headRepositoryOwner,isCrossRepository,isDraft"
+        return [self.gh(node, "pr", "view", str(row["number"]), "--repo", node["github"], "--json", fields)
+                for page in pages for row in page]
+
     def pr(self, node):
-        rows = self.gh(node, "pr", "list", "--repo", node["github"], "--state", "all", "--head", node["branch"],
-                       "--base", node["base"], "--json", "number,headRefOid,state,url,baseRefName")
+        rows = self.find_prs(node)
         if len(rows) > 1:
             raise Refused("ambiguous existing PR; reconcile manually")
         if not rows:
             body = self.directory / f"{node['id']}-pr-body.md"
             body.write_text(node.get("pr_body", "Adopt the verified dependency chain.\n"))
-            command(["gh", "pr", "create", "--repo", node["github"], "--head", node["branch"], "--base", node["base"],
+            command(["gh", "pr", "create", "--repo", node["github"], "--head", self.pr_source_ref(node), "--base", node["base"],
                      "--title", node.get("pr_title", "Adopt verified dependencies"), "--body-file", str(body)], node["path"])
-            rows = self.gh(node, "pr", "list", "--repo", node["github"], "--state", "all", "--head", node["branch"],
-                           "--base", node["base"], "--json", "number,headRefOid,state,url,baseRefName")
+            rows = self.find_prs(node)
             if len(rows) != 1:
                 raise Refused("PR creation postcondition uncertain; resume to reconcile")
-        pr = rows[0]
-        if pr["state"] != "OPEN" or pr["headRefOid"] != self.state["repositories"][node["id"]]["head"]:
-            raise Refused("existing PR is closed or its head moved")
-        return pr
+        actual = self.validate_pr(node, rows[0])
+        return {**actual, **self.pr_repositories(node, actual["number"], is_draft=actual.get("isDraft"))}
 
     def check_pr(self, node):
         expected = self.state["steps"][self.key(node, "pr")]["evidence"]
         actual = self.gh(node, "pr", "view", str(expected["number"]), "--repo", node["github"],
-                         "--json", "number,headRefOid,state,baseRefName,reviewDecision,isCrossRepository")
-        if actual["state"] != "OPEN" or actual["headRefOid"] != self.state["repositories"][node["id"]]["head"] or actual["baseRefName"] != node["base"] or actual.get("isCrossRepository"):
-            raise Refused("PR head/base/state changed or cross-repository PR")
-        if actual.get("reviewDecision") in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
-            raise Refused("PR review requirements are not satisfied")
-        return actual
+                         "--json", "number,headRefOid,state,baseRefName,headRefName,headRepository,headRepositoryOwner,reviewDecision,isCrossRepository,isDraft")
+        if actual.get("number") != expected["number"]:
+            raise Refused("PR identity changed")
+        self.validate_pr(node, actual, reviews=True)
+        return {**actual, **self.pr_repositories(node, expected["number"], expected, is_draft=actual.get("isDraft"))}
 
-    def workflow(self, node, name):
+    def association_matches(self, node, association, pr):
+        if association.get("number") != pr["number"]:
+            return False
+        saved = self.state["repositories"][node["id"]]
+        expected = {
+            "head": {"sha": saved["head"], "ref": node["branch"],
+                     "repo": {"id": pr["source_repository_id"],
+                              "full_name": node.get("source_github", node["github"])}},
+            "base": {"sha": saved["base"], "ref": node["base"],
+                     "repo": {"id": pr["base_repository_id"], "full_name": node["github"]}},
+        }
+        for side, want in expected.items():
+            actual = association.get(side)
+            if actual is None:
+                continue
+            if not isinstance(actual, dict) or any(key in actual and actual[key] != want[key] for key in ("sha", "ref")):
+                return False
+            repo = actual.get("repo")
+            if repo is not None and (not isinstance(repo, dict)
+                    or any(key in repo and repo[key] != want["repo"][key] for key in ("id", "full_name"))):
+                return False
+        return True
+
+    def workflow(self, node, name, publishing=False):
         head = self.state["repositories"][node["id"]]["head"]
         pages = self.api(node, f"actions/workflows/{name}/runs?head_sha={head}&per_page=100")
-        runs = [r for page in pages for r in page.get("workflow_runs", []) if r.get("head_sha") == head and r.get("event") in ("push", "pull_request", "workflow_dispatch")]
+        runs = []
+        for page in pages:
+            for run in page.get("workflow_runs", []):
+                if run.get("head_sha") != head:
+                    continue
+                if publishing:
+                    if run.get("event") == "push" and run.get("head_branch") == node["base"]:
+                        runs.append(run)
+                    continue
+                pr = self.state["steps"][self.key(node, "pr")]["evidence"]
+                source = node.get("source_github", node["github"])
+                if (run.get("event") != "pull_request" or run.get("head_branch") != node["branch"]
+                        or (run.get("head_repository") or {}).get("full_name") != source
+                        or (run.get("head_repository") or {}).get("id") != pr["source_repository_id"]
+                        or (run.get("repository") or {}).get("full_name") != node["github"]
+                        or (run.get("repository") or {}).get("id") != pr["base_repository_id"]):
+                    continue
+                associations = run.get("pull_requests", [])
+                if associations:
+                    if not all(self.association_matches(node, item, pr) for item in associations):
+                        continue
+                elif not ("source_github" in node and source != node["github"]):
+                    continue
+                # GitHub can omit pull_requests for fork runs; REST PR identity is
+                # rechecked before/after CI, and all repository IDs above must match.
+                runs.append(run)
         if not runs:
             raise Waiting(f"missing workflow {name} for {head}")
         run = max(runs, key=lambda r: (r["id"], r.get("run_attempt", 1)))
@@ -564,8 +672,7 @@ class Controller:
 
     def ci(self, node):
         self.check_all()
-        if node["kind"] == "consumer":
-            self.check_pr(node)
+        self.check_pr(node)
         head = self.state["repositories"][node["id"]]["head"]
         runs = [self.workflow(node, name) for name in node["ci_workflows"]]
         checks = [r for page in self.api(node, f"commits/{head}/check-runs?per_page=100") for r in page.get("check_runs", []) if r.get("head_sha") == head]
@@ -583,14 +690,15 @@ class Controller:
                 raise Refused(f"required check {name} concluded {results}")
         if any(value in ("failure", "error", "cancelled", "timed_out", "action_required", "stale") for value in observed.values()):
             raise Refused("an exact-head check failed")
-        if node["kind"] == "consumer":
-            self.check_pr(node)
+        self.check_pr(node)
         self.check_all()
         return {"head": head, "runs": runs, "checks": observed}
 
     def publish(self, node):
         self.check_all()
-        result = self.workflow(node, node["publish_workflow"])
+        if not self.passed(node, "land"):
+            raise Refused("publication requires verified landing on upstream base")
+        result = self.workflow(node, node["publish_workflow"], publishing=True)
         self.check_all()
         return result
 
