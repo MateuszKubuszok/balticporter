@@ -220,6 +220,39 @@ checkpoint loss. Signing or conflict failures preserve the checkout. Transient t
 failure stops the action without discarding unrelated passed proofs; demonstrated identity
 changes invalidate them.
 
+A source branch deleted by GitHub after landing is accepted only while the controller's
+landing is running or passed, its retained log proves its own successful normal base push,
+the upstream base is still the exact captured head, and the configured PR is merged at
+that head. Both PR APIs confirm the merged head; REST also
+confirms the original source/base names and repository IDs. A source branch present at a
+different head always invalidates proofs; a missing source branch before landing does too.
+Landing reconciliation refreshes
+the signed chain, merged PR identity and exact-head PR CI before recording success.
+If otherwise exact PR APIs still show an open PR after the owned push, reconciliation
+waits with the landing running. Pending post-landing checks also wait; failed checks stop.
+
+For a checkpoint produced by an older controller that invalidated passed proofs after a
+successful base push followed by automatic source-branch deletion, use the fixed executor:
+
+```sh
+python3 -B /path/to/fixed/scripts/landing.py recover-deleted-branch RUN_DIR
+python3 -B /path/to/fixed/scripts/landing.py resume RUN_DIR --once
+```
+
+Recovery requires the original feature-head failure, an ordered log of the original
+base/source heads, successful normal base push, landed base and missing source ref, and
+the complete original phase prefix. It checks retained passed receipts against their
+events and fingerprints, unchanged configuration/source/toolchain/submodules, authorized
+OpenPGP chains, and private POM/JAR hashes. Each landed repository needs an exact merged
+PR and fresh PR CI; previously passed publication and snapshot phases are refreshed too.
+It archives the original state, events, receipts and logs in `RUN_DIR/recovery-*` before
+validation. Validation failure leaves the checkpoint unchanged. Success restores only
+previously passed invalidated steps and leaves the failed landing running for ordinary
+reconciliation. The validation proof records the fixed executor's SHA-256.
+It never changes configuration, authorization, commits, refs, repository settings or remote
+actions. The fixed executor may live outside the frozen source checkout; adapters and their
+fingerprinted inputs stay at the originally captured revisions.
+
 The configuration, head/tree, captured base, adapter/toolchain inputs, submodules and
 dependency versions/artifacts bind the evidence. The batch proof binds the whole graph.
 Identity checks run around gates, after waits and immediately before mutation. A moved

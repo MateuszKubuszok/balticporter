@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import contextvars
+import copy
 import hashlib
 import json
 import os
@@ -319,6 +320,33 @@ class Controller:
         return digest({"repository": self.state["repositories"] if phase == "batch-proof" else identities[node["id"]],
                        "dependencies": dependencies, "config": self.state["config_digest"]})
 
+    def land_records(self, node, attempt):
+        path = self.directory / f"{node['id']}-land-{attempt}.log"
+        records = []
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        records.append(value)
+                except ValueError:
+                    pass  # Failure messages follow the JSON command records.
+        return records
+
+    def command_checkout(self, node, record):
+        cwd = record.get("cwd")
+        return isinstance(cwd, str) and bool(cwd) and Path(cwd).resolve() == Path(node["path"]).resolve()
+
+    def own_land_push(self, node, record):
+        head = self.state["repositories"][node["id"]]["head"]
+        return (record.get("argv") == ["git", "push", "origin", f"{head}:refs/heads/{node['base']}"]
+                and self.command_checkout(node, record) and record.get("exit_code") == 0)
+
+    def has_own_land_push(self, node):
+        attempt = self.state["steps"].get(self.key(node, "land"), {}).get("attempt", 0)
+        return any(self.own_land_push(node, row) for number in range(1, attempt + 1)
+                   for row in self.land_records(node, number))
+
     def check_identity(self, node):
         saved = self.state["repositories"][node["id"]]
         repin_step = self.state["steps"].get(self.key(node, "repin"), {})
@@ -344,8 +372,16 @@ class Controller:
         if actual not in permitted or own_step.get("status") == "passed" and actual != saved["head"]:
             raise IdentityChanged("base moved; old proof invalid, refresh and rerun gates")
         pushed = self.state["steps"].get(self.key(node, "push"), {})
-        if pushed.get("status") == "passed" and remote_oid(node, node["branch"], node.get("source_origin", "origin")) != saved["head"]:
-            raise IdentityChanged("feature source head moved; old proof invalid")
+        if pushed.get("status") == "passed":
+            feature = remote_oid(node, node["branch"], node.get("source_origin", "origin"))
+            if feature != saved["head"]:
+                if (feature is None and actual == saved["head"] and own_step.get("status") in ("running", "passed")
+                        and self.has_own_land_push(node)):
+                    # GitHub may delete an owned branch immediately after the base push.
+                    # A missing ref alone is never evidence of a successful landing.
+                    self.check_merged_pr(node)
+                else:
+                    raise IdentityChanged("feature source head moved; old proof invalid")
 
     def request(self, node):
         saved = self.state["repositories"][node["id"]]
@@ -609,6 +645,45 @@ class Controller:
         self.validate_pr(node, actual, reviews=True)
         return {**actual, **self.pr_repositories(node, expected["number"], expected, is_draft=actual.get("isDraft"))}
 
+    def check_merged_pr(self, node):
+        expected = self.state["steps"][self.key(node, "pr")]["evidence"]
+        saved = self.state["repositories"][node["id"]]
+        source = node.get("source_github", node["github"])
+        actual = self.gh(node, "pr", "view", str(expected["number"]), "--repo", node["github"],
+                         "--json", "number,state,headRefOid,headRefName,baseRefName,isDraft,mergeCommit")
+        rest = self.gh(node, "api", f"repos/{node['github']}/pulls/{expected['number']}")
+        head, base = rest.get("head", {}), rest.get("base", {})
+        if (actual.get("number") != expected["number"]
+                or actual.get("headRefOid") != saved["head"]
+                or actual.get("headRefName") != node["branch"] or actual.get("baseRefName") != node["base"]
+                or actual.get("isDraft") is not False
+                or rest.get("number") != expected["number"] or rest.get("draft") is not False
+                or head.get("sha") != saved["head"] or head.get("ref") != node["branch"]
+                or base.get("ref") != node["base"] or base.get("sha") not in (saved["base"], saved["head"])
+                or any((side.get("repo") or {}).get("full_name") != name
+                       or type(expected.get(key)) is not int or expected[key] <= 0
+                       or type((side.get("repo") or {}).get("id")) is not int
+                       or (side.get("repo") or {}).get("id") != expected[key]
+                       for side, name, key in ((head, source, "source_repository_id"),
+                                               (base, node["github"], "base_repository_id")))
+                or remote_oid(node, node["base"]) != saved["head"]):
+            raise Refused("exact configured PR does not prove the captured head was merged")
+        merged_head = (actual.get("mergeCommit") or {}).get("oid")
+        if (actual.get("state") == "MERGED" and merged_head == saved["head"]
+                and rest.get("state") == "closed" and rest.get("merged") is True
+                and rest.get("merge_commit_sha") == saved["head"]):
+            return {"pr": actual, "repositories": rest}
+        # Ref deletion and PR API updates need not become visible together.
+        if (self.state["steps"].get(self.key(node, "land"), {}).get("status") == "running"
+                and self.has_own_land_push(node)
+                and actual.get("state") in ("OPEN", "MERGED") and rest.get("state") in ("open", "closed")
+                and (actual.get("state") == "OPEN" or rest.get("state") == "open")
+                and (actual.get("state") != "MERGED" or merged_head == saved["head"])
+                and (rest.get("merged") is not True or rest.get("merge_commit_sha") == saved["head"])
+                and (rest.get("state") != "closed" or rest.get("merged") is True)):
+            raise Waiting("waiting for exact merged PR evidence after the controller's base push")
+        raise Refused("exact configured PR does not prove the captured head was merged")
+
     def association_matches(self, node, association, pr):
         if association.get("number") != pr["number"]:
             return False
@@ -670,9 +745,11 @@ class Controller:
             raise Refused(f"workflow {name} concluded {run.get('conclusion')}")
         return run
 
-    def ci(self, node):
-        self.check_all()
-        self.check_pr(node)
+    def ci(self, node, landed=False):
+        check_all = (lambda: [self.check_identity(n) for n in self.config["repositories"]]) if landed else self.check_all
+        check_pr = self.check_merged_pr if landed else self.check_pr
+        check_all()
+        check_pr(node)
         head = self.state["repositories"][node["id"]]["head"]
         runs = [self.workflow(node, name) for name in node["ci_workflows"]]
         checks = [r for page in self.api(node, f"commits/{head}/check-runs?per_page=100") for r in page.get("check_runs", []) if r.get("head_sha") == head]
@@ -684,14 +761,14 @@ class Controller:
             observed[f"status:{status['context']}"] = status["state"]
         for name in node["required_checks"]:
             results = [observed[k] for k in (f"check:{name}", f"status:{name}") if k in observed]
-            if not results or any(r in ("pending", "queued", "in_progress") for r in results):
+            if not results or any(r in ("pending", "queued", "in_progress") or landed and r is None for r in results):
                 raise Waiting(f"required check {name} is missing or pending")
             if any(r != "success" and not (r in ("neutral", "skipped") and name in node.get("conditional_checks", [])) for r in results):
                 raise Refused(f"required check {name} concluded {results}")
         if any(value in ("failure", "error", "cancelled", "timed_out", "action_required", "stale") for value in observed.values()):
             raise Refused("an exact-head check failed")
-        self.check_pr(node)
-        self.check_all()
+        check_pr(node)
+        check_all()
         return {"head": head, "runs": runs, "checks": observed}
 
     def publish(self, node):
@@ -786,7 +863,9 @@ class Controller:
         saved = self.state["repositories"][node["id"]]
         actual = remote_oid(node, node["base"])
         if actual == saved["head"]:
-            return {"remote_head": actual, "reconciled": True}
+            signed_chain(node, saved["base"], saved["head"])
+            return {"remote_head": actual, "reconciled": True, "merged_pr": self.check_merged_pr(node),
+                    "ci": self.ci(node, landed=True)}
         if actual != saved["base"]:
             raise Refused("base moved; landing requires new proof")
         self.check_pr(node)
@@ -873,6 +952,136 @@ class Controller:
                     raise
                 self.run_step(node, phase, once)
 
+    def recover_deleted_branch(self):
+        """Restore original receipts only after proving the legacy post-push failure."""
+        with self.lock():
+            if json.loads((self.directory / "state.json").read_text()) != self.state:
+                raise Refused("checkpoint changed since loading; reload before recovery")
+            original = copy.deepcopy(self.state)
+            archive = self.directory / f"recovery-{time.time_ns()}"
+            archive.mkdir()
+            for path in self.directory.iterdir():
+                if path.is_file() and (path.suffix in (".json", ".jsonl", ".log")):
+                    shutil.copy2(path, archive / path.name)
+            token = COMMAND_LOG.set(str(archive / "validation.log"))
+            try:
+                proof = self.validate_deleted_branch_recovery()
+                # All validation is read-only. Commit the restored statuses together.
+                self.state["recoveries"] = [*self.state.get("recoveries", []),
+                                            {"archive": str(archive), "proof": proof}]
+                atomic_json(archive / "proof.json", proof)
+                self.save()
+                self.event(operation="recover-deleted-branch", archive=str(archive), restored=proof["restored"])
+                return proof
+            except BaseException:
+                self.state = original
+                raise
+            finally:
+                COMMAND_LOG.reset(token)
+
+    def validate_deleted_branch_recovery(self):
+        reason = "feature source head moved; old proof invalid"
+        if (digest(read_config(self.state["config_path"])) != self.state["config_digest"]
+                or digest(self.config) != self.state["config_digest"]):
+            raise Refused("recovery requires the unchanged captured configuration")
+        order = sequence(self.config)
+        steps = self.state["steps"]
+        failures = [key for key, step in steps.items() if step.get("status") == "failed"]
+        if len(failures) != 1 or not failures[0].endswith(":land"):
+            raise Refused("recovery requires exactly one failed landing")
+        failed = failures[0]
+        if (failed not in order or set(steps) != set(order[:order.index(failed) + 1])
+                or steps[failed].get("error") != reason
+                or order.index(failed) > order.index(self.state["authorized_until"])):
+            raise Refused("recovery requires the original post-push feature-deletion failure")
+        events = [json.loads(line) for line in (self.directory / "events.jsonl").read_text().splitlines()]
+        restored = []
+        for key in order[:order.index(failed) + 1]:
+            step = steps[key]
+            name, phase = key.split(":")
+            node = next(n for n in self.config["repositories"] if n["id"] == name)
+            history = [event for event in events if event.get("step") == key]
+            want = "failed" if key == failed else "passed"
+            running = [i for i, event in enumerate(history) if event.get("status") == "running"]
+            if (not running or len(history) != running[-1] + 2
+                    or history[-1].get("status") != want
+                    or history[running[-1]].get("attempt") != step.get("attempt")
+                    or not step.get("started", float("inf")) <= history[running[-1]].get("time", -1) <= step.get("ended", -1) <= history[-1].get("time", -1)
+                    or step.get("fingerprint") != self.fingerprint(node, phase)):
+                raise Refused(f"original phase events/fingerprint do not prove {key}")
+            if key == failed:
+                if history[-1].get("error") != reason:
+                    raise Refused("original failed landing event changed")
+                continue
+            if history[-1]["time"] > steps[failed].get("started", -1):
+                raise Refused(f"original phase passed after the failed landing started: {key}")
+            receipt = self.directory / f"{name}-{phase}-{step['attempt']}.json"
+            if (step.get("status") != "invalidated" or step.get("invalidation") != reason
+                    or "evidence" not in step or json.loads(receipt.read_text()) != step["evidence"]):
+                raise Refused(f"original passed receipt does not prove {key}")
+            restored.append(key)
+        node = next(n for n in self.config["repositories"] if self.key(n, "land") == failed)
+        saved = self.state["repositories"][node["id"]]
+        records = self.land_records(node, steps[failed]["attempt"])
+        def observations(branch, remote):
+            argv = ["git", "ls-remote", "--refs", remote, f"refs/heads/{branch}"]
+            return [(index, row.get("stdout", "").strip()) for index, row in enumerate(records)
+                    if row.get("argv") == argv and self.command_checkout(node, row) and row.get("exit_code") == 0]
+        bases = observations(node["base"], "origin")
+        features = observations(node["branch"], node.get("source_origin", "origin"))
+        own_pushes = [index for index, row in enumerate(records) if self.own_land_push(node, row)]
+        def ordered_push(index):
+            before_base = [row for i, row in bases if i < index]
+            before_feature = [row for i, row in features if i < index]
+            after_feature = [(i, row) for i, row in features if i > index]
+            return (before_base and before_base[-1] == f"{saved['base']}\trefs/heads/{node['base']}"
+                    and before_feature and before_feature[-1] == f"{saved['head']}\trefs/heads/{node['branch']}"
+                    and after_feature and all(not row for i, row in after_feature)
+                    and any(index < i < after_feature[-1][0] and row == f"{saved['head']}\trefs/heads/{node['base']}"
+                            for i, row in bases))
+        if not any(ordered_push(index) for index in own_pushes):
+            raise Refused("original log does not prove the ordered own base push and source deletion")
+        for key in restored:
+            steps[key]["status"] = "passed"
+        steps[failed]["status"] = "running"
+        artifacts = []
+        def verify_artifacts(value):
+            if isinstance(value, dict):
+                for kind in ("pom", "jar"):
+                    if kind in value or kind + "_sha256" in value:
+                        path = Path(value.get(kind, ""))
+                        expected = value.get(kind + "_sha256")
+                        if not path.is_absolute() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                            raise Refused(f"private artifact changed or lacks its original hash: {path}")
+                        artifacts.append({"path": str(path), "sha256": expected})
+                for child in value.values():
+                    verify_artifacts(child)
+            elif isinstance(value, list):
+                for child in value:
+                    verify_artifacts(child)
+        for other in self.config["repositories"]:
+            identity = self.state["repositories"][other["id"]]
+            self.check_identity(other)
+            signed_chain(other, identity["base"], identity["head"])
+            for artifact in identity.get("artifacts", []):
+                if any(key not in artifact for key in ("pom", "pom_sha256", "jar", "jar_sha256")):
+                    raise Refused("recovery requires original private POM/JAR hashes")
+        verify_artifacts(self.state)
+        remote = {}
+        for other in self.config["repositories"]:
+            if self.passed(other, "land") or other == node:
+                evidence = {"merged_pr": self.check_merged_pr(other), "ci": self.ci(other, landed=True)}
+                if self.passed(other, "publish"):
+                    evidence["publish"] = self.workflow(other, other["publish_workflow"], publishing=True)
+                if self.passed(other, "snapshot"):
+                    evidence["snapshot"] = self.snapshot(other)
+                remote[other["id"]] = evidence
+        for other in self.config["repositories"]:
+            self.check_identity(other)
+        # Failed land deliberately remains running: resume performs the normal reconcile.
+        return {"restored": restored, "running": failed, "remote": remote, "artifacts": artifacts,
+                "executor_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -881,7 +1090,7 @@ def main(argv=None):
     init.add_argument("config")
     init.add_argument("--run-dir", required=True)
     init.add_argument("--until", help="maximum authorized node-id:phase (default: first node's first phase)")
-    for name in ("status", "resume"):
+    for name in ("status", "resume", "recover-deleted-branch"):
         part = sub.add_parser(name)
         part.add_argument("run_dir")
         if name == "resume":
@@ -894,6 +1103,8 @@ def main(argv=None):
             print(json.dumps({"run_dir": args.run_dir, "authorized_until": state["authorized_until"]}))
         elif args.operation == "status":
             print((Path(args.run_dir) / "state.json").read_text())
+        elif args.operation == "recover-deleted-branch":
+            print(json.dumps(Controller(args.run_dir).recover_deleted_branch()))
         else:
             Controller(args.run_dir).resume(args.until, args.once)
         return 0

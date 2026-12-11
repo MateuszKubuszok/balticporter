@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import unittest
 from unittest.mock import patch
@@ -36,6 +37,13 @@ class Remote(landing.Controller):
     workflow_source = None
     workflow_source_id = None
     omit_fork_associations = True
+    merged_sha = None
+    merged_source_id = None
+    merged_base_id = None
+    merged_closed_unmerged = False
+    merged_base_sha = None
+    merged_pending = False
+    post_land_checks_pending = False
 
     def api(self, node, path):
         head = self.state["repositories"][node["id"]]["head"]
@@ -50,23 +58,33 @@ class Remote(landing.Controller):
                                     "id": self.workflow_source_id or (2 if node.get("source_github", node["github"]) != node["github"] else 1)},
                 "repository": {"full_name": node["github"], "id": 1}}]}]
         if "check-runs" in path:
+            conclusion = self.checks_conclusion
+            if self.post_land_checks_pending and landing.remote_oid(node, node["base"]) == head:
+                conclusion = None
             return [{"check_runs": [{"id": 13, "name": "Test", "head_sha": head,
-                                     "status": "completed", "conclusion": self.checks_conclusion}]}]
+                                     "status": "completed", "conclusion": conclusion}]}]
         return [{"statuses": []}]
 
     def gh(self, node, *args):
         head = self.pr_head or self.state["repositories"][node["id"]]["head"]
         source = self.pr_source or node.get("source_github", node["github"])
+        merged = landing.remote_oid(node, node["base"]) == self.state["repositories"][node["id"]]["head"]
+        visible_merge = merged and not self.merged_pending
         value = {"number": 1, "headRefOid": head, "state": "OPEN", "url": "fixture:pr/1",
                  "baseRefName": node["base"], "headRefName": self.pr_branch or node["branch"],
                  "headRepository": {"nameWithOwner": source}, "headRepositoryOwner": {"login": source.split('/')[0]},
                  "reviewDecision": "APPROVED", "isCrossRepository": source != node["github"], "isDraft": self.pr_draft}
+        if visible_merge:
+            value.update(state="CLOSED" if self.merged_closed_unmerged else "MERGED",
+                         mergeCommit={"oid": self.merged_sha or head})
         if args == ("api", f"repos/{node['github']}/pulls/1"):
-            return {"number": 1, "state": "open", "draft": self.pr_draft if self.rest_draft is None else self.rest_draft,
+            return {"number": 1, "state": "closed" if visible_merge else "open", "merged": visible_merge and not self.merged_closed_unmerged,
+                    "merge_commit_sha": self.merged_sha or head if visible_merge else None,
+                    "draft": self.pr_draft if self.rest_draft is None else self.rest_draft,
                     "head": {"sha": head, "ref": self.pr_branch or node["branch"],
-                             "repo": {"full_name": source, "id": 2 if source != node["github"] else 1}},
-                    "base": {"ref": node["base"], "sha": self.state["repositories"][node["id"]]["base"],
-                             "repo": {"full_name": node["github"], "id": 1}}}
+                             "repo": {"full_name": source, "id": self.merged_source_id if merged and self.merged_source_id else (2 if source != node["github"] else 1)}},
+                    "base": {"ref": node["base"], "sha": self.merged_base_sha if merged and self.merged_base_sha else self.state["repositories"][node["id"]]["base"],
+                             "repo": {"full_name": node["github"], "id": self.merged_base_id if merged and self.merged_base_id else 1}}}
         if args[:2] == ("api", "--method"):
             assert f"repos/{node['github']}/pulls" in args
             assert f"head={node.get('source_github', node['github']).split('/')[0]}:{node['branch']}" in args
@@ -204,6 +222,257 @@ class LandingTest(unittest.TestCase):
         self.shell(["git", "config", f"url.{fork}.insteadOf", url], self.repo)
         self.node.update(source_github="personal/project", source_origin=url)
         return fork
+
+    def deleting_feature_after_land(self):
+        original = landing.git
+        def git(node, *args):
+            result = original(node, *args)
+            if args[:2] == ("push", "origin") and args[-1].endswith(":refs/heads/" + node["base"]):
+                original(node, "push", node.get("source_origin", "origin"), ":refs/heads/" + node["branch"])
+            return result
+        return patch.object(landing, "git", side_effect=git)
+
+    def legacy_deletion_failure(self):
+        # Real immutable files model the original private publication receipts.
+        artifact = {"group": "example", "artifact": "fixture"}
+        for kind in ("pom", "jar"):
+            path = self.root / ("private." + kind)
+            path.write_bytes(("fixture " + kind).encode())
+            artifact.update({kind: str(path), kind + "_sha256": landing.hashlib.sha256(path.read_bytes()).hexdigest()})
+        self.node["batch_proof"][-1] = self.node["batch_proof"][-1].replace(
+            "{'group':'example','artifact':'fixture','version':v['version']}",
+            "{**" + repr(artifact) + ",'version':v['version']}")
+        controller = self.controller("framework:land")
+        reason = "feature source head moved; old proof invalid"
+        with self.deleting_feature_after_land(), patch.object(controller, "check_merged_pr", side_effect=landing.IdentityChanged(reason)):
+            with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+                controller.resume()
+        self.assertEqual(controller.state["steps"]["framework:land"]["status"], "failed")
+        self.assertEqual(controller.state["steps"]["framework:gate"]["status"], "invalidated")
+        return controller
+
+    def test_auto_deleted_feature_after_own_land_preserves_all_proofs(self):
+        controller = self.controller("framework:land")
+        with self.deleting_feature_after_land():
+            controller.resume()
+        self.assertIsNone(landing.remote_oid(self.node, "topic"))
+        self.assertTrue(all(step["status"] == "passed" for step in controller.state["steps"].values()))
+        controller.check_all()
+        controller.resume()
+        controller.merged_base_sha = self.head
+        controller.check_all()
+
+    def test_auto_deleted_consumer_feature_preserves_provider_proofs(self):
+        consumer = self.consumer()
+        controller = self.controller("application:land", [self.node, consumer])
+        with self.deleting_feature_after_land(), patch.object(controller, "adapter", side_effect=self.fixture_adapter(controller)), \
+                patch.object(landing.urllib.request, "urlopen", return_value=self.pom(controller)):
+            controller.resume()
+        self.assertTrue(all(step["status"] == "passed" for step in controller.state["steps"].values()))
+        self.assertIsNone(landing.remote_oid(self.node, "topic"))
+        self.assertIsNone(landing.remote_oid(consumer, "topic"))
+        controller.check_all()
+
+    def test_external_exact_merge_and_deletion_cannot_claim_owned_landing(self):
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        check_all = controller.check_all
+        moved = False
+        def external_merge():
+            nonlocal moved
+            if controller.state["steps"].get("framework:land", {}).get("status") == "running" and not moved:
+                moved = True
+                self.shell(["git", "push", "origin", self.head + ":refs/heads/master"], self.repo)
+                self.shell(["git", "push", "origin", ":refs/heads/topic"], self.repo)
+            check_all()
+        with patch.object(controller, "check_all", side_effect=external_merge):
+            with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+                controller.resume()
+        self.assertFalse(controller.has_own_land_push(self.node))
+
+    def test_merged_api_lag_and_pending_landed_check_resume_without_invalidating(self):
+        controller = self.controller("framework:land")
+        controller.merged_pending = True
+        now = [time.time()]
+        with patch.object(landing.time, "time", side_effect=lambda: now[0]), self.deleting_feature_after_land():
+            with self.assertRaisesRegex(landing.Waiting, "merged PR evidence"):
+                controller.resume(once=True)
+            self.assertEqual(controller.state["steps"]["framework:land"]["status"], "running")
+            self.assertTrue(controller.passed(self.node, "ci"))
+            controller.merged_pending = False
+            controller.post_land_checks_pending = True
+            now[0] += 301
+            with self.assertRaisesRegex(landing.Waiting, "required check"):
+                controller.resume(once=True)
+            self.assertEqual(controller.state["steps"]["framework:land"]["status"], "running")
+            self.assertTrue(controller.passed(self.node, "gate"))
+            controller.post_land_checks_pending = False
+            now[0] += 301
+            controller.resume(once=True)
+        self.assertTrue(controller.passed(self.node, "land"))
+        self.assertTrue(controller.state["steps"]["framework:land"]["evidence"]["reconciled"])
+
+    def test_auto_deleted_fork_feature_after_own_land_requires_exact_merged_pr(self):
+        self.configure_fork()
+        controller = self.controller("framework:land")
+        with self.deleting_feature_after_land():
+            controller.resume()
+        alias = self.root / "checkout-alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        aliased_node = {**self.node, "path": str(alias)}
+        self.assertTrue(controller.has_own_land_push(self.node))
+        self.assertTrue(controller.has_own_land_push(aliased_node))
+        controller.check_identity(self.node)
+        controller.check_identity(aliased_node)
+        for field, value in (("merged_sha", self.base), ("merged_source_id", 99),
+                             ("merged_base_id", 99), ("merged_closed_unmerged", True),
+                             ("pr_source", "stranger/project"), ("pr_draft", True)):
+            with self.subTest(field=field):
+                setattr(controller, field, value)
+                with patch.object(controller, "check_merged_pr", wraps=controller.check_merged_pr) as merged:
+                    with self.assertRaisesRegex(landing.Refused, "configured PR"):
+                        controller.check_identity(aliased_node)
+                    merged.assert_called_once()
+                setattr(controller, field, None if field != "pr_draft" else False)
+
+    def test_missing_feature_before_land_invalidates_proofs(self):
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        self.shell(["git", "push", "origin", ":refs/heads/topic"], self.repo)
+        with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+            controller.resume()
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+
+    def test_moved_feature_after_land_still_invalidates_proofs(self):
+        controller = self.controller("framework:land")
+        controller.resume()
+        self.shell(["git", "--git-dir", str(self.bare), "update-ref", "refs/heads/topic", self.base])
+        with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+            controller.check_all()
+        self.assertFalse(controller.passed(self.node, "gate"))
+
+    def test_external_base_advance_after_auto_deletion_is_rejected(self):
+        controller = self.controller("framework:land")
+        with self.deleting_feature_after_land():
+            controller.resume()
+        self.commit("concurrent", "other writer")
+        self.shell(["git", "push", "origin", "HEAD:master"], self.repo)
+        self.shell(["git", "checkout", "--detach", self.head], self.repo)
+        with self.assertRaisesRegex(landing.IdentityChanged, "base moved"):
+            controller.check_all()
+
+    def test_legacy_deletion_recovery_preserves_archive_and_reconciles_land(self):
+        controller = self.legacy_deletion_failure()
+        original = (self.directory / "state.json").read_bytes()
+        proof = controller.recover_deleted_branch()
+        self.assertEqual(proof["running"], "framework:land")
+        self.assertEqual(controller.state["steps"]["framework:land"]["status"], "running")
+        archive = Path(controller.state["recoveries"][-1]["archive"])
+        self.assertEqual((archive / "state.json").read_bytes(), original)
+        self.assertEqual(json.loads((archive / "proof.json").read_text()), proof)
+        with patch.object(landing, "git", wraps=landing.git) as commands:
+            controller.resume()
+        self.assertFalse(any(call.args[1] == "push" for call in commands.call_args_list if len(call.args) > 1))
+        self.assertTrue(controller.state["steps"]["framework:land"]["evidence"]["reconciled"])
+
+    def test_recovery_accepts_restored_exact_owned_feature(self):
+        controller = self.legacy_deletion_failure()
+        self.shell(["git", "push", "origin", self.head + ":refs/heads/topic"], self.repo)
+        controller.recover_deleted_branch()
+        controller.resume()
+        self.assertTrue(controller.passed(self.node, "land"))
+
+    def test_recovery_rejects_changed_receipts_events_fingerprints_and_push_log(self):
+        controller = self.legacy_deletion_failure()
+        files = [self.directory / "framework-gate-1.json", self.directory / "events.jsonl",
+                 self.directory / "framework-land-1.log"]
+        def change_deletion_evidence():
+            rows = []
+            for line in files[2].read_text().splitlines():
+                try:
+                    row = json.loads(line)
+                    if row.get('argv') == ['git', 'ls-remote', '--refs', 'origin', 'refs/heads/topic'] and not row['stdout'].strip():
+                        row['stdout'] = self.base + '\trefs/heads/topic\n'
+                    rows.append(json.dumps(row))
+                except ValueError:
+                    rows.append(line)
+            files[2].write_text('\n'.join(rows))
+        def change_fingerprint():
+            controller.state['steps']['framework:gate']['fingerprint'] = 'tampered'
+            controller.save()
+        mutations = [lambda: files[0].write_text('{}'),
+                     lambda: files[1].write_text('\n'.join(line for line in files[1].read_text().splitlines()
+                                                          if '"status": "passed"' not in line)),
+                     lambda: files[2].write_text(''),
+                     change_deletion_evidence,
+                     change_fingerprint]
+        original_state = json.loads(json.dumps(controller.state))
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                original_files = [path.read_bytes() for path in files]
+                mutate()
+                disk = (self.directory / "state.json").read_bytes()
+                with self.assertRaises(landing.Refused):
+                    controller.recover_deleted_branch()
+                self.assertEqual((self.directory / "state.json").read_bytes(), disk)
+                for path, content in zip(files, original_files):
+                    path.write_bytes(content)
+                controller.state = json.loads(json.dumps(original_state))
+                controller.save()
+
+    def test_recovery_rejects_stale_loaded_checkpoint(self):
+        controller = self.legacy_deletion_failure()
+        newer = json.loads((self.directory / "state.json").read_text())
+        newer['operator_note'] = 'another controller saved a newer checkpoint'
+        landing.atomic_json(self.directory / "state.json", newer)
+        with self.assertRaisesRegex(landing.Refused, "checkpoint changed since loading"):
+            controller.recover_deleted_branch()
+        self.assertEqual(json.loads((self.directory / "state.json").read_text()), newer)
+
+    def test_recovery_rejects_pass_event_after_failed_land_started(self):
+        controller = self.legacy_deletion_failure()
+        events = self.directory / "events.jsonl"
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        for row in rows:
+            if row.get('step') == 'framework:gate' and row.get('status') == 'passed':
+                row['time'] = controller.state['steps']['framework:land']['started'] + 1
+        events.write_text('\n'.join(json.dumps(row) for row in rows))
+        original = (self.directory / "state.json").read_bytes()
+        with self.assertRaisesRegex(landing.Refused, "passed after the failed landing started"):
+            controller.recover_deleted_branch()
+        self.assertEqual((self.directory / "state.json").read_bytes(), original)
+
+    def test_recovery_rejects_changed_private_artifact_and_fresh_failed_ci(self):
+        controller = self.legacy_deletion_failure()
+        path = self.root / "private.jar"
+        content = path.read_bytes()
+        path.write_bytes(b'changed')
+        original = (self.directory / "state.json").read_bytes()
+        with self.assertRaisesRegex(landing.Refused, "private artifact"):
+            controller.recover_deleted_branch()
+        path.write_bytes(content)
+        controller.checks_conclusion = "failure"
+        with self.assertRaisesRegex(landing.Refused, "required check"):
+            controller.recover_deleted_branch()
+        self.assertEqual((self.directory / "state.json").read_bytes(), original)
+
+    def test_recovery_rejects_moved_feature_unmerged_pr_and_changed_config(self):
+        controller = self.legacy_deletion_failure()
+        original = (self.directory / "state.json").read_bytes()
+        self.shell(["git", "push", "origin", self.base + ":refs/heads/topic"], self.repo)
+        with self.assertRaisesRegex(landing.Refused, "feature source head moved"):
+            controller.recover_deleted_branch()
+        self.shell(["git", "push", "origin", ":refs/heads/topic"], self.repo)
+        controller.merged_closed_unmerged = True
+        with self.assertRaisesRegex(landing.Refused, "configured PR"):
+            controller.recover_deleted_branch()
+        controller.merged_closed_unmerged = False
+        config = json.loads(self.config.read_text())
+        config['timeout_seconds'] = 1
+        self.config.write_text(json.dumps(config))
+        with self.assertRaisesRegex(landing.Refused, "unchanged captured configuration"):
+            controller.recover_deleted_branch()
+        self.assertEqual((self.directory / "state.json").read_bytes(), original)
 
     def test_engine_ci_failure_never_moves_upstream_base(self):
         controller = self.controller()
