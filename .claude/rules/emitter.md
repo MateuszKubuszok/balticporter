@@ -329,6 +329,12 @@ KIND; this is one about a MEMBER — a `Lowered` kind can translate three fabric
   reference is no reason for the bean phase to refuse a pair: simple-graphs' `Edge::getWeight`
   rendered `self$.getWeight()` on a parenless getter and froze the `weight` rename. Kind (a).
 
+- (a) An unbound method reference at a functional interface with proper type arguments takes
+  its lambda parameter types from that target, including an inherited receiver narrower than
+  the declaring class. Its inner call still preserves Java's selected receiver/member signature
+  and virtual dispatch. A top-level wildcard keeps the existing typed-parameter fallback;
+  choosing its written upper bound alone loses the interface declaration's bounds.
+
 - An enum constructor parameter is a MEMBER only where it stands for a field it supersedes or the
   body reassigns it (`EnumShape.memberParams`); any other is emitted plain, as java's is no member.
   Emitted `var`, a parameter named `name` pushed anim8's `DitherAlgorithm` into the sealed shape

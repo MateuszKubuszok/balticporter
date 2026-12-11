@@ -356,22 +356,34 @@ private[emit] trait TirEmitterExprs:
           samAscribed(s"(($ps) => ${tpe(tt.tpe)}.${local(s)}($as))", mrT, tt.tpe)
         case Left(tt) =>
           val self = "self$"
-          // ARITY is java's, off the node; parameter TYPES are the SYMBOL's, and the two can
-          // disagree for an external member with no readable MethodType — where they disagree the
-          // whole lambda goes un-annotated rather than half-annotated (same poly-expression rule).
+          // ARITY is the referenced method's, but parameter TYPES belong to the target SAM.
+          // Base::method can target Function[Derived, R], and its argument slots can likewise
+          // narrow a declaration's Object or box its primitive. Let the SAM context infer them;
+          // annotating with the qualifier/member types creates a different apply signature.
           val arity = referent match
             case Referent.Instance(n) => n
             case Referent.Static(n)   => n // unreachable: the arm above took it
+          val args    = (0 until arity).map(k => s"a$k$$").toList
+          val target  = unboundSamTarget(mrT)
           val formals = methodParams(s)
-          val named   = formals.sizeIs == arity && !hasWildcardArg(tt.tpe)
-          val as      = (0 until arity).map(k => s"a$k$$").mkString(", ")
-          // the receiver parameter is ANNOTATED only when the qualifier names a real type: a RAW
-          // qualifier annotated with it makes the call return an unusable capture, since java's
-          // reference takes its meaning entirely from the TARGET (e.g. Comparator.comparing).
-          val recvT = if named then s": ${tpe(tt.tpe)}" else ""
-          val extra = (0 until arity).toList.map(k => if named then s"${escDef(s"a$k$$")}: ${tpe(formals(k))}" else escDef(s"a$k$$"))
-          val ps    = (s"${escDef(self)}$recvT" :: extra).mkString(", ")
-          samAscribed(s"(($ps) => $self.${local(s)}${callParens(s, as)})", mrT, tt.tpe)
+          val named   = target.isEmpty && formals.sizeIs == arity && !hasWildcardArg(tt.tpe)
+          val recv    = escDef(self) + (if named then s": ${tpe(tt.tpe)}" else "")
+          val extra   = args.zipWithIndex.map((name, k) => escDef(name) + (if named then s": ${tpe(formals(k))}" else ""))
+          val ps      = (recv :: extra).mkString(", ")
+          // A narrower SAM receiver/argument must not re-resolve Base::choose(Object) to a
+          // Derived.choose(String) overload. Keep the SAM signature, but select the invocation
+          // through Java's qualifier and instantiated formal types. This is an upcast, not a
+          // super call: an override of the SAME signature still dispatches dynamically.
+          val pinCall  = target.nonEmpty && arity > 0 && !hasWildcardArg(tt.tpe) && unboundOverloadAlternatives(tt.tpe, s, arity)
+          val slots    = formals.map(ParentSubst.subst(_, receiverTypeSubst(tt.tpe)))
+          val callRecv = if pinCall then s"($self: ${tpe(tt.tpe)})" else self
+          val as       = args.zipWithIndex
+            .map { (name, k) =>
+              slots.lift(k).filter(t => pinCall && t != TypeRepr.NoType && !t.isInstanceOf[TypeRepr.TypeBounds] && !namesForeignTypeParam(t)).fold(name)(t => s"($name: ${tpe(t)})")
+            }
+            .mkString(", ")
+          val fn = s"(($ps) => $callRecv.${local(s)}${callParens(s, as)})"
+          target.map(t => s"($fn: ${tpe(t)})").getOrElse(samAscribed(fn, mrT, tt.tpe))
         // a BOUND reference to a member declared PARENLESS has no method to eta-expand: a lambda
         // over the receiver, evaluated ONCE where java evaluated it (JLS 15.13.3)
         case Right(e) if referent == Referent.Instance(0) && parenlessDecl(s) =>
@@ -587,6 +599,36 @@ private[emit] trait TirEmitterExprs:
     val ok = concrete(target) && headOf(target) != headOf(ctor)
     if ok then s"($fn: ${tpe(target)})" else fn
 
+  /** Explicit SAM typing for proper top-level arguments, including scoped type variables and nested wildcards. A top-level wildcard needs JLS 9.9 grounding against declaration bounds; retain the
+    * existing annotated fallback rather than invent that intersection here.
+    */
+  private[emit] def unboundSamTarget(target: TypeRepr): Option[TypeRepr] =
+    def nameable(t: TypeRepr): Boolean = t match
+      case _: TypeRepr.TypeRef => true
+      case TypeRepr.AppliedType(tc, as) => nameable(tc) && as.forall(nameable)
+      case TypeRepr.TypeBounds(lo, hi)  =>
+        (lo == TypeRepr.NoType || nameable(lo)) && (hi == TypeRepr.NoType || nameable(hi))
+      case _ => false
+    target match
+      case TypeRepr.AppliedType(tc, as) if headSymOf(tc).exists(s => !sym(s).flags.isParam) && as.forall(t => !t.isInstanceOf[TypeRepr.TypeBounds] && nameable(t)) => Some(target)
+      case TypeRepr.TypeRef(_, s) if !sym(s).flags.isParam                                                                                                         => Some(target)
+      case _                                                                                                                                                       => None
+
+  /** A SAM's narrower receiver can see overloads introduced below the written qualifier; its narrower arguments can also select another overload on the qualifier or an ancestor. Same-signature
+    * overrides are not alternatives: those must keep virtual dispatch.
+    */
+  private[emit] def unboundOverloadAlternatives(qualifier: TypeRepr, method: SymId, arity: Int): Boolean =
+    headSymOf(qualifier).exists { root =>
+      (root :: overrideGraph.descendantsOf(root)).exists { owner =>
+        // The overload index contains owned declarations only. Missing external metadata is
+        // unknown, including Object whose redundant superclass edges the frontend removes.
+        !program.definitionOf(owner).exists(_.isInstanceOf[Tree.ClassDef]) || overrideGraph.externalAncestorsOf(owner).nonEmpty || overloads.sameName(owner, sym(method).name).exists { other =>
+          other.symbol != method && other.paramss.flatten.sizeIs == arity &&
+          methodParams(other.symbol) != methodParams(method)
+        }
+      }
+    }
+
   /** a STATIC member reached through an instance expression rather than through its own type. */
   private[emit] def staticThroughInstance(recv: Term, m: SymId): Boolean =
     val s = sym(m)
@@ -772,13 +814,15 @@ private[emit] trait TirEmitterExprs:
   /** what the RECEIVER's static type says an ancestor's type parameters are — [[ParentSubst.of]] composed with the receiver's OWN application, collapsing `Bar.T` to `Int` for `Foo[Int] <: Bar[X]` in
     * one map. Empty for a receiver this program does not declare, or a raw one — the caller's own nameability test then declines.
     */
-  private[emit] def receiverSubst(recv: Term): Map[SymId, TypeRepr] =
+  private[emit] def receiverSubst(recv: Term): Map[SymId, TypeRepr] = receiverTypeSubst(recv.tpe)
+
+  private[emit] def receiverTypeSubst(receiver: TypeRepr): Map[SymId, TypeRepr] =
     def headArgs(t: TypeRepr): Option[(SymId, List[TypeRepr])] = t match
       case TypeRepr.AppliedType(TypeRepr.TypeRef(_, s), as) => Some(s -> as)
       case TypeRepr.TypeRef(_, s)                           => Some(s -> Nil)
       case TypeRepr.ThisType(s)                             => Some(s -> Nil)
       case _                                                => scala.None
-    headArgs(recv.tpe)
+    headArgs(receiver)
       .flatMap { (s, as) =>
         program.definitionOf(s).collect { case c: Tree.ClassDef => c }.map { cd =>
           val own = cd.tparams.map(_.symbol).zip(as).toMap
