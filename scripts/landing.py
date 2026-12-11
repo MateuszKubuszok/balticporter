@@ -707,7 +707,60 @@ class Controller:
                 return False
         return True
 
-    def workflow(self, node, name, publishing=False):
+    def retained_pr_association(self, node, name, run):
+        step = self.state["steps"].get(self.key(node, "ci"), {})
+        landing = self.state["steps"].get(self.key(node, "land"), {})
+        saved = self.state["repositories"][node["id"]]
+        evidence = step.get("evidence", {})
+        configured = node["ci_workflows"]
+        originals = evidence.get("runs", [])
+        if (step.get("status") != "passed" or landing.get("status") not in ("running", "passed")
+                or not self.has_own_land_push(node) or step.get("fingerprint") != self.fingerprint(node, "ci")
+                or evidence.get("head") != saved["head"] or name not in configured
+                or len(originals) != len(configured) or type(step.get("attempt")) is not int):
+            return False
+        receipt = self.directory / f"{node['id']}-ci-{step['attempt']}.json"
+        try:
+            if json.loads(receipt.read_text()) != evidence:
+                return False
+        except (OSError, ValueError):
+            return False
+        original = originals[configured.index(name)]
+        identity = ("id", "run_attempt", "workflow_id", "path", "head_sha", "event", "head_branch")
+        if (not isinstance(original, dict)
+                or original.get("status") != "completed" or original.get("conclusion") != "success"
+                or any(type(original.get(key)) is not int or original[key] <= 0
+                       or type(run.get(key)) is not int for key in ("id", "run_attempt", "workflow_id"))
+                or any(original.get(key) != run.get(key) for key in identity)):
+            return False
+        workflow = str(name)
+        if workflow.isdigit():
+            if original["workflow_id"] != int(workflow) or not str(original.get("path", "")).startswith(".github/workflows/"):
+                return False
+        elif original.get("path") != (workflow if workflow.startswith(".github/workflows/") else ".github/workflows/" + workflow):
+            return False
+        source = node.get("source_github", node["github"])
+        pr = self.state["steps"][self.key(node, "pr")]["evidence"]
+        for side, repository, key in (("head_repository", source, "source_repository_id"),
+                                      ("repository", node["github"], "base_repository_id")):
+            if ((original.get(side) or {}).get("full_name") != repository
+                    or (original.get(side) or {}).get("id") != pr[key]):
+                return False
+        associations = original.get("pull_requests", [])
+        if not associations or not all(self.association_matches(node, item, pr) for item in associations):
+            return False
+        for item in associations:
+            for side, sha, ref, key in (("head", saved["head"], node["branch"], "source_repository_id"),
+                                        ("base", saved["base"], node["base"], "base_repository_id")):
+                actual = item.get(side) or {}
+                if (actual.get("sha") != sha or actual.get("ref") != ref
+                        or (actual.get("repo") or {}).get("id") != pr[key]):
+                    return False
+        self.check_identity(node)
+        self.check_merged_pr(node)
+        return True
+
+    def workflow(self, node, name, publishing=False, landed=False):
         head = self.state["repositories"][node["id"]]["head"]
         pages = self.api(node, f"actions/workflows/{name}/runs?head_sha={head}&per_page=100")
         runs = []
@@ -732,9 +785,11 @@ class Controller:
                     if not all(self.association_matches(node, item, pr) for item in associations):
                         continue
                 elif not ("source_github" in node and source != node["github"]):
-                    continue
+                    if not landed or run.get("pull_requests") != [] or not self.retained_pr_association(node, name, run):
+                        continue
                 # GitHub can omit pull_requests for fork runs; REST PR identity is
-                # rechecked before/after CI, and all repository IDs above must match.
+                # rechecked before/after CI. Merged same-repo runs additionally need
+                # their original exact successful run and complete PR association.
                 runs.append(run)
         if not runs:
             raise Waiting(f"missing workflow {name} for {head}")
@@ -751,7 +806,7 @@ class Controller:
         check_all()
         check_pr(node)
         head = self.state["repositories"][node["id"]]["head"]
-        runs = [self.workflow(node, name) for name in node["ci_workflows"]]
+        runs = [self.workflow(node, name, landed=landed) for name in node["ci_workflows"]]
         checks = [r for page in self.api(node, f"commits/{head}/check-runs?per_page=100") for r in page.get("check_runs", []) if r.get("head_sha") == head]
         statuses = [r for page in self.api(node, f"commits/{head}/status?per_page=100") for r in page.get("statuses", [])]
         observed = {}

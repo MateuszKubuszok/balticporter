@@ -230,6 +230,13 @@ Landing reconciliation refreshes
 the signed chain, merged PR identity and exact-head PR CI before recording success.
 If otherwise exact PR APIs still show an open PR after the owned push, reconciliation
 waits with the landing running. Pending post-landing checks also wait; failed checks stop.
+GitHub may also remove a merged same-repository workflow run's PR association. Landing
+reconciliation accepts an explicitly empty association only when the original passed CI
+receipt binds that exact run ID, attempt, workflow ID/path, head, branch and repositories
+to the captured PR through its complete original association. The receipt and fingerprint
+must still match, the controller's own push must be logged, and merged PR identity is
+checked freshly. Fresh workflow success and commit checks remain required. This exception
+does not apply before landing or override a nonempty contradictory association.
 
 For a checkpoint produced by an older controller that invalidated passed proofs after a
 successful base push followed by automatic source-branch deletion, use the fixed executor:

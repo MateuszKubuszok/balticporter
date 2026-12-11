@@ -37,6 +37,11 @@ class Remote(landing.Controller):
     workflow_source = None
     workflow_source_id = None
     omit_fork_associations = True
+    omit_merged_associations = False
+    workflow_run_id = None
+    workflow_run_attempt = 1
+    workflow_id_override = None
+    workflow_path_override = None
     merged_sha = None
     merged_source_id = None
     merged_base_id = None
@@ -48,12 +53,25 @@ class Remote(landing.Controller):
     def api(self, node, path):
         head = self.state["repositories"][node["id"]]["head"]
         if "actions/workflows/" in path:
-            return [{"workflow_runs": [{"id": 12, "run_attempt": 1,
+            name = path.split("actions/workflows/", 1)[1].split("/runs?", 1)[0]
+            run_id, workflow_id = {"ci.yml": (12, 101), "quality.yml": (14, 102), "release.yml": (16, 103)}[name]
+            source = node.get("source_github", node["github"])
+            source_id = 2 if source != node["github"] else 1
+            associations = [{"number": 1,
+                             "head": {"sha": head, "ref": node["branch"], "repo": {"id": source_id}},
+                             "base": {"sha": self.state["repositories"][node["id"]]["base"],
+                                      "ref": node["base"], "repo": {"id": 1}}}]
+            if (self.omit_fork_associations and source != node["github"]
+                    or self.omit_merged_associations and landing.remote_oid(node, node["base"]) == head):
+                associations = []
+            return [{"workflow_runs": [{"id": self.workflow_run_id or run_id, "run_attempt": self.workflow_run_attempt,
+                "workflow_id": self.workflow_id_override or workflow_id,
+                "path": self.workflow_path_override or ".github/workflows/" + name,
                 "head_sha": self.workflow_head or head, "status": "completed",
                 "conclusion": self.workflow_conclusion,
                 "event": self.workflow_event or ("push" if node["publish_workflow"] in path else "pull_request"),
                 "head_branch": node["base"] if node["publish_workflow"] in path else node["branch"],
-                "pull_requests": ([] if self.omit_fork_associations and node.get("source_github", node["github"]) != node["github"] else [{"number": 1}]) if self.workflow_associations is None else self.workflow_associations,
+                "pull_requests": associations if self.workflow_associations is None else self.workflow_associations,
                 "head_repository": {"full_name": self.workflow_source or node.get("source_github", node["github"]),
                                     "id": self.workflow_source_id or (2 if node.get("source_github", node["github"]) != node["github"] else 1)},
                 "repository": {"full_name": node["github"], "id": 1}}]}]
@@ -272,6 +290,126 @@ class LandingTest(unittest.TestCase):
         self.assertIsNone(landing.remote_oid(self.node, "topic"))
         self.assertIsNone(landing.remote_oid(consumer, "topic"))
         controller.check_all()
+
+    def test_landed_association_uses_original_receipt_for_each_workflow(self):
+        self.node["ci_workflows"] = ["ci.yml", "quality.yml"]
+        controller = self.controller("framework:land")
+        land = controller.land
+        def interrupted(node):
+            land(node)
+            raise KeyboardInterrupt()
+        with self.deleting_feature_after_land(), patch.object(controller, "land", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                controller.resume()
+        original = json.loads(json.dumps(controller.state["steps"]["framework:ci"]["evidence"]))
+        self.assertTrue(all(run["pull_requests"] for run in original["runs"]))
+        resumed = Remote(self.directory)
+        resumed.omit_merged_associations = True
+        with patch.object(landing, "git", wraps=landing.git) as commands:
+            resumed.resume()
+        self.assertFalse(any(call.args[1] == "push" for call in commands.call_args_list if len(call.args) > 1))
+        self.assertEqual(resumed.state["steps"]["framework:ci"]["evidence"], original)
+        fresh = resumed.state["steps"]["framework:land"]["evidence"]["ci"]["runs"]
+        self.assertEqual([run["path"] for run in fresh], [".github/workflows/ci.yml", ".github/workflows/quality.yml"])
+        self.assertTrue(all(run["pull_requests"] == [] for run in fresh))
+        self.assertTrue(resumed.passed(self.node, "land"))
+
+    def test_landed_association_refuses_preland_empty_signals(self):
+        controller = self.controller("framework:land")
+        controller.resume("framework:ci")
+        controller.workflow_associations = []
+        for landed in (False, True):
+            with self.subTest(landed=landed), self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+                controller.workflow(self.node, "ci.yml", landed=landed)
+        with self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+            controller.ci(self.node)
+        self.assertEqual(landing.remote_oid(self.node, "master"), self.base)
+        self.assertNotIn("framework:land", controller.state["steps"])
+
+    def test_landed_association_requires_original_exact_run_and_receipt(self):
+        controller = self.controller("framework:land")
+        with self.deleting_feature_after_land():
+            controller.resume()
+        controller.workflow_associations = []
+        self.assertEqual(controller.ci(self.node, landed=True)["runs"][0]["pull_requests"], [])
+        for field, value, reset in (("workflow_run_id", 99, None), ("workflow_run_attempt", 2, 1),
+                                    ("workflow_id_override", 999, None),
+                                    ("workflow_path_override", ".github/workflows/other.yml", None),
+                                    ("workflow_event", "push", None), ("workflow_source", "stranger/project", None),
+                                    ("workflow_source_id", 999, None)):
+            with self.subTest(field=field):
+                setattr(controller, field, value)
+                with self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+                    controller.ci(self.node, landed=True)
+                setattr(controller, field, reset)
+        step = controller.state["steps"]["framework:ci"]
+        receipt = self.directory / f"framework-ci-{step['attempt']}.json"
+        content = receipt.read_bytes()
+        receipt.write_text('{}')
+        with self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+            controller.ci(self.node, landed=True)
+        receipt.write_bytes(content)
+        for field, value in (("status", "invalidated"), ("fingerprint", "changed")):
+            original = step[field]
+            step[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+                controller.ci(self.node, landed=True)
+            step[field] = original
+        changes = [lambda run: run.update(pull_requests=[{"number": 999}]),
+                   lambda run: run.update(pull_requests=[{"number": 1}]),
+                   lambda run: run.update(conclusion="failure"),
+                   lambda run: run.update(path=".github/workflows/other.yml")]
+        original = step["evidence"]
+        for change in changes:
+            changed = json.loads(content)
+            change(changed["runs"][0])
+            step["evidence"] = changed
+            landing.atomic_json(receipt, changed)
+            with self.subTest(change=change), self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+                controller.ci(self.node, landed=True)
+            step["evidence"] = original
+            receipt.write_bytes(content)
+
+    def test_landed_association_checks_fresh_pr_workflow_and_checks(self):
+        controller = self.controller("framework:land")
+        with self.deleting_feature_after_land():
+            controller.resume()
+        self.shell(["git", "push", "origin", self.head + ":refs/heads/topic"], self.repo)
+        controller.workflow_associations = []
+        controller.merged_source_id = 999
+        with self.assertRaisesRegex(landing.Refused, "configured PR"):
+            controller.workflow(self.node, "ci.yml", landed=True)
+        controller.merged_source_id = None
+        controller.workflow_associations = [{"number": 999}]
+        with patch.object(controller, "retained_pr_association", wraps=controller.retained_pr_association) as fallback:
+            with self.assertRaisesRegex(landing.Waiting, "missing workflow"):
+                controller.ci(self.node, landed=True)
+            fallback.assert_not_called()
+        controller.workflow_associations = []
+        controller.workflow_conclusion = "failure"
+        with self.assertRaisesRegex(landing.Refused, "workflow.*failure"):
+            controller.ci(self.node, landed=True)
+        controller.workflow_conclusion = "success"
+        controller.checks_conclusion = "failure"
+        with self.assertRaisesRegex(landing.Refused, "required check.*failure"):
+            controller.ci(self.node, landed=True)
+        controller.checks_conclusion = "success"
+        self.shell(["git", "--git-dir", str(self.bare), "update-ref", "refs/heads/topic", self.base])
+        with self.assertRaisesRegex(landing.IdentityChanged, "feature source head moved"):
+            controller.workflow(self.node, "ci.yml", landed=True)
+
+    def test_landed_association_recovery_preserves_original_ci_receipt(self):
+        controller = self.legacy_deletion_failure()
+        receipt = self.directory / "framework-ci-1.json"
+        original = receipt.read_bytes()
+        controller.workflow_associations = []
+        proof = controller.recover_deleted_branch()
+        self.assertEqual(controller.state["steps"]["framework:land"]["status"], "running")
+        self.assertEqual(proof["remote"]["framework"]["ci"]["runs"][0]["pull_requests"], [])
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertTrue(controller.state["steps"]["framework:ci"]["evidence"]["runs"][0]["pull_requests"])
+        controller.resume()
+        self.assertTrue(controller.passed(self.node, "land"))
 
     def test_external_exact_merge_and_deletion_cannot_claim_owned_landing(self):
         controller = self.controller("framework:land")
